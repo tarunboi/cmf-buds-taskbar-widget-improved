@@ -1,0 +1,2485 @@
+// ==WindhawkMod==
+// @id              cmf-buds-taskbar-widget
+// @name            CMF Buds Pro 2 Taskbar Battery Widget
+// @description     Minimalist transparent taskbar battery widget and ANC controller for CMF Buds Pro 2 on Windows 11 (connected-only, optimized)
+// @version         1.3.0
+// @author          tarunboi
+// @github          https://github.com/tarunboi
+// @include         explorer.exe
+// @architecture    x86-64
+// @compilerOptions -lws2_32 -ld2d1 -ldwrite -ldwmapi -lole32 -lgdi32 -lshell32 -lwindowscodecs -ladvapi32
+// ==/WindhawkMod==
+
+// ==WindhawkModReadme==
+/*
+# CMF Buds Pro 2 Taskbar Battery Widget (v1.3.0)
+
+Optimized, strictly connected-only Windhawk mod for CMF Buds Pro 2 battery
+monitoring and ANC control on Windows 11/10.
+
+- **Author (v1.3.0 improvements):** Tarun Soni (`tarunboi`) — AI-assisted optimization
+- **Based on:** `D1verlin/windhawk-cmf-buds-pro-2` (MIT License)
+
+## Key v1.3.0 Improvements
+- **Strictly connected-only visibility:** Centralized `ShouldShowTaskbarPill()`
+  check enforcing `showTaskbarPill`, valid non-fullscreen taskbar, live BT
+  connection, and valid battery data; clears stale state and hides both pill
+  and flyout on disconnect.
+- **Instant disconnect detection:** Dynamically checks `BluetoothGetDeviceInfo`
+  (`bthprops.cpl`) every 2s so closing the case lid or disconnecting in Windows
+  Settings hides the widget promptly and stops radio-waking connect retries.
+- **Event-driven RFCOMM worker:** Uses `WSAEventSelect` +
+  `WSAWaitForMultipleEvents` instead of a 20 Hz polling loop and 10s blocking
+  connect waits.
+- **Thread-safe non-blocking UI:** ANC switches and sync requests go through
+  atomics to the worker thread; fixes concurrent `send()` and `g_opId` races.
+- **Low idle overhead:** Stops `IDT_UI_TICK_TIMER` when disconnected/disabled,
+  caches DirectWrite formats and Direct2D brushes, removes asset reloads from
+  flyout open, skips redundant `SetWindowPos` and redraws, and gates disk
+  logging behind `enableDebugLog` (default `false`, 512 KB cap).
+- **Bug fixes:** Restores `g_hPillOldBmp` before deleting the DIB section,
+  handles `D2DERR_RECREATE_TARGET`, fixes the `EnumChildWindows` Widgets search
+  bug, validates frame headers & CRC-16/MODBUS, filters absent-bud values > 100,
+  and adds proper UTF-8 registry name decoding.
+*/
+// ==/WindhawkModReadme==
+
+// ==WindhawkModSettings==
+/*
+- showTaskbarPill: true
+  $name: "Показывать виджет на панели задач"
+  $description: "Минималистичный индикатор батареи наушников и кейса на панели задач"
+- pillPosition: "left_auto"
+  $name: "Позиционирование"
+  $description: "left_auto: автоматически слева с учетом виджетов Windows, left_fixed: фиксированный отступ слева, tray_left: перед системным треем"
+  $options:
+    - left_auto: "Слева (с авто-обходом виджетов Windows)"
+    - left_fixed: "Слева с фиксированным отступом"
+    - tray_left: "Справа (перед системным треем)"
+- pillLeftOffset: 16
+  $name: "Отступ от левого края / виджетов (px)"
+  $description: "Расстояние в пикселях от левого края панели задач, правого края виджета погоды или левого края системного трея"
+- pillYOffset: 0
+  $name: "Смещение по вертикали Y (px)"
+  $description: "Тонкая подстройка: смещение вверх (-) или вниз (+)"
+- hideWhenDisconnected: true
+  $name: "Показывать только при подключении"
+  $description: "Виджет отображается на панели задач только когда наушники подключены (и скрывается вместе с окном управления при отключении или закрытии кейса)"
+- showCaseBattery: true
+  $name: "Показывать заряд кейса"
+  $description: "Отображать заряд кейса, когда он доступен в данных"
+- deviceMac: "auto"
+  $name: "MAC-адрес CMF Buds"
+  $description: "auto для авто-поиска парных CMF/Nothing Buds или конкретный MAC (например 2C:BE:EE:C1:D9:2B)"
+- pollIntervalSec: 30
+  $name: "Интервал опроса батареи (сек)"
+  $description: "Периодичность фонового запроса статуса батареи (наушники также присылают события автономно)"
+- enableDebugLog: false
+  $name: "Отладочный лог в файл"
+  $description: "Писать журнал диагностики в %TEMP%\\cmf-buds-widget.log (с ограничением размера до 512 КБ)"
+*/
+// ==/WindhawkModSettings==
+
+#include <winsock2.h>
+#include <ws2bth.h>
+#include <windows.h>
+#ifndef WH_STANDALONE_RUNNER
+#include <windhawk_api.h>
+#endif
+#include <windowsx.h>
+#include <dwmapi.h>
+#ifdef DrawText
+#undef DrawText
+#endif
+#include <d2d1.h>
+#include <dwrite.h>
+#include <wincodec.h>
+#include <shellapi.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdio>
+#include <ctime>
+#include <cwchar>
+#include <cwctype>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+template <typename T>
+static inline void SafeRelease(T*& p) {
+    if (p) {
+        p->Release();
+        p = nullptr;
+    }
+}
+
+// --- Debug Logging ---
+// Improvement (v1.3.0): Disk logging is now opt-in (enableDebugLog = false),
+// serialized with a mutex, and truncated above 512 KB so it never bloats %TEMP%.
+static std::atomic<bool> g_enableDebugLog{false};
+static std::mutex g_logMutex;
+
+static void WriteDebugLog(const wchar_t* fmt, ...) {
+    const bool logToFile = g_enableDebugLog.load(std::memory_order_relaxed);
+#ifdef WH_STANDALONE_RUNNER
+    if (!logToFile) return;
+#endif
+
+    wchar_t buf[1024];
+    va_list args;
+    va_start(args, fmt);
+    _vsnwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE, fmt, args);
+    va_end(args);
+
+#ifndef WH_STANDALONE_RUNNER
+    Wh_Log(L"%ls", buf);
+#endif
+
+    if (!logToFile) return;
+
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    static std::wstring s_logFile;
+    if (s_logFile.empty()) {
+        wchar_t tempPath[MAX_PATH] = {};
+        if (GetTempPathW(MAX_PATH, tempPath)) {
+            s_logFile = std::wstring(tempPath) + L"cmf-buds-widget.log";
+        } else {
+            return;
+        }
+    }
+
+    const wchar_t* mode = L"a, ccs=UTF-8";
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (GetFileAttributesExW(s_logFile.c_str(), GetFileExInfoStandard, &fad)) {
+        ULONGLONG sz = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        if (sz > 512ULL * 1024ULL) {
+            mode = L"w, ccs=UTF-8";
+        }
+    }
+
+    FILE* f = _wfopen(s_logFile.c_str(), mode);
+    if (f) {
+        time_t t = time(nullptr);
+        struct tm tmInfo = {};
+        localtime_s(&tmInfo, &t);
+        wchar_t timeBuf[32];
+        wcsftime(timeBuf, ARRAYSIZE(timeBuf), L"[%H:%M:%S] ", &tmInfo);
+        fputws(timeBuf, f);
+        fputws(buf, f);
+        fputws(L"\n", f);
+        fclose(f);
+    }
+}
+
+// --- DWM Window Backdrop Constants (Windows 11) ---
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+
+#ifndef DWMWA_SYSTEMBACKDROP_TYPE
+#define DWMWA_SYSTEMBACKDROP_TYPE 38
+#endif
+
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+
+#ifndef DWMSBT_TRANSIENTWINDOW
+#define DWMSBT_TRANSIENTWINDOW 3 // Acrylic
+#endif
+
+#ifndef DWMWCP_ROUND
+#define DWMWCP_ROUND 2
+#endif
+
+// --- SetWindowCompositionAttribute Definitions ---
+typedef enum _ACCENT_STATE {
+    ACCENT_DISABLED = 0,
+    ACCENT_ENABLE_GRADIENT = 1,
+    ACCENT_ENABLE_TRANSPARENTGRADIENT = 2,
+    ACCENT_ENABLE_BLURBEHIND = 3,
+    ACCENT_ENABLE_ACRYLICBLURBEHIND = 4,
+    ACCENT_ENABLE_HOSTBACKDROP = 5,
+    ACCENT_INVALID_STATE = 6
+} ACCENT_STATE;
+
+typedef struct _ACCENT_POLICY {
+    ACCENT_STATE AccentState;
+    DWORD AccentFlags;
+    DWORD GradientColor;
+    DWORD AnimationId;
+} ACCENT_POLICY;
+
+typedef struct _WINDOWCOMPOSITIONATTRIBDATA {
+    DWORD Attrib;
+    PVOID pvData;
+    SIZE_T cbData;
+} WINDOWCOMPOSITIONATTRIBDATA;
+
+typedef BOOL(WINAPI* pfnSetWindowCompositionAttribute)(HWND, WINDOWCOMPOSITIONATTRIBDATA*);
+
+// --- Dynamic bthprops.cpl ABI for Bluetooth ACL Link-State Checks ---
+// Improvement (v1.3.0): Loaded dynamically via LoadLibraryW so no extra -lbthprops
+// import library is required. Lets the worker detect disconnected earbuds instantly
+// and avoid spamming RFCOMM connect() (which wakes the radio and blocks up to 10s).
+struct BT_DEVICE_INFO_COMPAT {
+    DWORD dwSize;
+    ULONGLONG Address;
+    ULONG ulClassofDevice;
+    BOOL fConnected;
+    BOOL fRemembered;
+    BOOL fAuthenticated;
+    SYSTEMTIME stLastSeen;
+    SYSTEMTIME stLastUsed;
+    WCHAR szName[248];
+};
+static_assert(offsetof(BT_DEVICE_INFO_COMPAT, Address) == 8, "Unexpected Address offset");
+static_assert(offsetof(BT_DEVICE_INFO_COMPAT, fConnected) == 20, "Unexpected fConnected offset");
+static_assert(sizeof(BT_DEVICE_INFO_COMPAT) == 560, "Unexpected BLUETOOTH_DEVICE_INFO size");
+
+typedef DWORD(WINAPI* pfnBluetoothGetDeviceInfo)(HANDLE hRadio, BT_DEVICE_INFO_COMPAT* pbtdi);
+
+enum class BtLinkState {
+    Unknown,
+    Disconnected,
+    Connected
+};
+
+static ULONGLONG MacBytesToBtAddr(const unsigned char mac[6]) {
+    ULONGLONG addr = 0;
+    for (int i = 0; i < 6; ++i) {
+        addr = (addr << 8) | mac[i];
+    }
+    return addr;
+}
+
+static BtLinkState QueryBtLinkState(pfnBluetoothGetDeviceInfo pGetDevInfo, const unsigned char mac[6]) {
+    if (!pGetDevInfo) return BtLinkState::Unknown;
+
+    BT_DEVICE_INFO_COMPAT info = {};
+    info.dwSize = sizeof(info);
+    info.Address = MacBytesToBtAddr(mac);
+
+    DWORD res = pGetDevInfo(nullptr, &info);
+    if (res == ERROR_SUCCESS) {
+        return info.fConnected ? BtLinkState::Connected : BtLinkState::Disconnected;
+    }
+    if (res == ERROR_NOT_FOUND || res == ERROR_NO_MORE_ITEMS) {
+        return BtLinkState::Disconnected;
+    }
+    return BtLinkState::Unknown;
+}
+
+static float UiScale(HWND h) {
+    UINT d = h ? GetDpiForWindow(h) : 96;
+    return d ? static_cast<float>(d) / 96.0f : 1.0f;
+}
+
+static void ApplyAcrylicBlur(HWND hWnd, DWORD gradientColor) {
+    BOOL darkMode = TRUE;
+    DwmSetWindowAttribute(hWnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkMode, sizeof(darkMode));
+
+    DWORD cornerPref = DWMWCP_ROUND;
+    DwmSetWindowAttribute(hWnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
+
+    MARGINS margins = { -1, -1, -1, -1 };
+    DwmExtendFrameIntoClientArea(hWnd, &margins);
+
+    DWORD backdropType = DWMSBT_TRANSIENTWINDOW; // Acrylic
+    DwmSetWindowAttribute(hWnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdropType, sizeof(backdropType));
+
+    HMODULE hUser = GetModuleHandleW(L"user32.dll");
+    if (hUser) {
+        auto pSetWindowCompositionAttribute =
+            reinterpret_cast<pfnSetWindowCompositionAttribute>(GetProcAddress(hUser, "SetWindowCompositionAttribute"));
+        if (pSetWindowCompositionAttribute) {
+            ACCENT_POLICY policy = {};
+            policy.AccentState = ACCENT_ENABLE_ACRYLICBLURBEHIND;
+            policy.AccentFlags = 0; // Pure minimal: ZERO borders!
+            policy.GradientColor = gradientColor;
+            WINDOWCOMPOSITIONATTRIBDATA data = {};
+            data.Attrib = 19;
+            data.pvData = &policy;
+            data.cbData = sizeof(policy);
+            pSetWindowCompositionAttribute(hWnd, &data);
+        }
+    }
+}
+
+// --- Mod Settings Structure ---
+struct ModSettings {
+    bool showTaskbarPill = true;
+    std::wstring pillPosition = L"left_auto";
+    int pillLeftOffset = 16;
+    int pillYOffset = 0;
+    bool hideWhenDisconnected = true;
+    bool showCaseBattery = true;
+    std::wstring deviceMac = L"auto";
+    int pollIntervalSec = 30;
+    bool enableDebugLog = false;
+};
+
+// --- Earbuds Data Snapshot ---
+struct BudsBatteryState {
+    bool connected = false;
+    bool hasData = false;
+    int batteryLeft = -1;
+    int batteryRight = -1;
+    int batteryCase = -1;
+    bool chargingLeft = false;
+    bool chargingRight = false;
+    bool chargingCase = false;
+    int ancMode = 3; // 1 = ANC Active, 2 = Transparency, 3 = Off
+    std::wstring deviceName = L"CMF Buds Pro 2";
+    std::wstring deviceMac;
+    time_t lastUpdated = 0;
+};
+
+// Improvement (v1.3.0): Always wipe stale battery/charging/ANC state on disconnect
+// so old values never remain visible or flash briefly on reconnect.
+static void ResetConnectionStateLocked(BudsBatteryState& st) {
+    st.connected = false;
+    st.hasData = false;
+    st.batteryLeft = -1;
+    st.batteryRight = -1;
+    st.batteryCase = -1;
+    st.chargingLeft = false;
+    st.chargingRight = false;
+    st.chargingCase = false;
+    st.ancMode = 3;
+    st.lastUpdated = 0;
+}
+
+// --- Global State ---
+static ModSettings g_settings;
+static std::shared_mutex g_settingsMutex;
+static std::atomic<uint64_t> g_btSettingsVersion{1};
+
+static BudsBatteryState g_state;
+static std::shared_mutex g_stateMutex;
+
+static HANDLE g_stopEvent = nullptr;
+static HANDLE g_wakeEvent = nullptr;
+// Improvement (v1.3.0): Lock-free command handoff keeps all socket send() calls
+// strictly on the Bluetooth worker thread (no UI stalls, no g_opId/stream races).
+static std::atomic<int> g_pendingAncMode{0};
+static std::atomic<bool> g_forceSyncRequested{false};
+static std::thread g_workerThread;
+
+// UI Handles
+static std::atomic<HWND> g_hTrayWnd{nullptr};
+static HWND g_hFlyoutWnd = nullptr;
+static HWND g_hTaskbarPillWnd = nullptr;
+static std::thread g_uiThread;
+static HANDLE g_uiReadyEvent = nullptr;
+static DWORD g_uiThreadId = 0;
+static UINT g_uTaskbarRestartMsg = 0;
+static bool g_tickTimerActive = false;
+
+static const UINT WM_APP_DATA_UPDATED = WM_APP + 101;
+static const UINT_PTR IDT_UI_TICK_TIMER = 1001;
+
+// Hover, Press & Geometry Cache
+static bool g_pillHovered = false;
+static int g_pillLastX = -9999;
+static int g_pillLastY = -9999;
+static int g_pillLastW = 0;
+static int g_pillLastH = 0;
+static int g_flyoutHoveredBtn = 0; // 1=ANC, 2=Transparency, 3=Off, 4=Sync
+static int g_flyoutPressedBtn = 0;
+
+// Direct2D, DirectWrite & WIC Interfaces
+static ID2D1Factory* g_pD2DFactory = nullptr;
+static IDWriteFactory* g_pDWriteFactory = nullptr;
+static IWICImagingFactory* g_pWICFactory = nullptr;
+
+// Improvement (v1.3.0): Device-independent text formats are created once per UI thread.
+static IDWriteTextFormat* g_pFmtPill = nullptr;
+static IDWriteTextFormat* g_pFmtFlyoutTitle = nullptr;
+static IDWriteTextFormat* g_pFmtFlyoutPct = nullptr;
+static IDWriteTextFormat* g_pFmtFlyoutStatus = nullptr;
+static IDWriteTextFormat* g_pFmtFlyoutLabel = nullptr;
+static IDWriteTextFormat* g_pFmtFlyoutBtn = nullptr;
+
+// Flyout Render Target & Cached Brushes/Bitmaps
+static ID2D1HwndRenderTarget* g_pRenderTargetFlyout = nullptr;
+static ID2D1Bitmap* g_pBmpFlyoutLeft = nullptr;
+static ID2D1Bitmap* g_pBmpFlyoutRight = nullptr;
+static ID2D1Bitmap* g_pBmpFlyoutCase = nullptr;
+static ID2D1SolidColorBrush* g_pFlyoutWhiteBrush = nullptr;
+static ID2D1SolidColorBrush* g_pFlyoutMutedBrush = nullptr;
+static ID2D1SolidColorBrush* g_pFlyoutRedBrush = nullptr;
+static ID2D1SolidColorBrush* g_pFlyoutBarTrackBrush = nullptr;
+static ID2D1SolidColorBrush* g_pFlyoutHoverBrush = nullptr;
+static ID2D1SolidColorBrush* g_pFlyoutPressBrush = nullptr;
+
+// Pill Render Target & Cached Brushes/Bitmaps/GDI Backing DIB
+static ID2D1DCRenderTarget* g_pDCRenderTargetPill = nullptr;
+static ID2D1Bitmap* g_pBmpPillLeft = nullptr;
+static ID2D1Bitmap* g_pBmpPillRight = nullptr;
+static ID2D1Bitmap* g_pBmpPillCase = nullptr;
+static ID2D1SolidColorBrush* g_pPillWhiteBrush = nullptr;
+static ID2D1SolidColorBrush* g_pPillHoverBrush = nullptr;
+static HDC g_hPillMemDC = nullptr;
+static HBITMAP g_hPillDIB = nullptr;
+static HGDIOBJ g_hPillOldBmp = nullptr; // Saved so DeleteObject(g_hPillDIB) succeeds cleanly
+static unsigned int* g_pPillBits = nullptr;
+static int g_pillDIBW = 0;
+static int g_pillDIBH = 0;
+
+// Forward Declarations
+static void PositionTaskbarPill(HWND hWnd, bool forceRender);
+static bool RenderPill(HWND hWnd, const BudsBatteryState& state, bool showCase);
+static bool RenderPillCurrent(HWND hWnd);
+static void HidePill(bool hideFlyout);
+static void ToggleFlyout();
+static void DiscardPillResources();
+static void DiscardFlyoutResources();
+static void DiscardDirect2DResources();
+static void ReloadAssets();
+static void PostDataUpdated();
+static void RequestAncChange(int targetMode);
+static void RequestForceSync();
+
+static void PostDataUpdated() {
+    HWND hTray = g_hTrayWnd.load(std::memory_order_acquire);
+    if (hTray && IsWindow(hTray)) {
+        PostMessageW(hTray, WM_APP_DATA_UPDATED, 0, 0);
+    }
+}
+
+static void RequestAncChange(int targetMode) {
+    if (targetMode < 1 || targetMode > 3) return;
+    g_pendingAncMode.store(targetMode, std::memory_order_release);
+    if (g_wakeEvent) SetEvent(g_wakeEvent);
+}
+
+static void RequestForceSync() {
+    g_forceSyncRequested.store(true, std::memory_order_release);
+    if (g_wakeEvent) SetEvent(g_wakeEvent);
+}
+
+// --- String Helpers ---
+static std::wstring TrimWhitespace(const std::wstring& s) {
+    size_t start = 0;
+    while (start < s.size() && iswspace(s[start])) ++start;
+    size_t end = s.size();
+    while (end > start && iswspace(s[end - 1])) --end;
+    return s.substr(start, end - start);
+}
+
+static std::wstring Utf8ToWide(const char* bytes, size_t len) {
+    while (len > 0 && bytes[len - 1] == '\0') --len;
+    if (len == 0) return L"";
+    int needed = MultiByteToWideChar(CP_UTF8, 0, bytes, static_cast<int>(len), nullptr, 0);
+    if (needed <= 0) return L"";
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, bytes, static_cast<int>(len), &out[0], needed);
+    return out;
+}
+
+// --- Find Asset File Path (Portable, User-Agnostic) ---
+static std::wstring GetAssetPath(const wchar_t* filename) {
+    // 1. Standard Windhawk ProgramData shared directory
+    wchar_t envProgramData[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"ProgramData", envProgramData, MAX_PATH)) {
+        std::wstring p = std::wstring(envProgramData) + L"\\Windhawk\\Assets\\CMFBuds\\" + filename;
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+    }
+
+    // 2. Relative to current running module/DLL
+    HMODULE hMod = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(GetAssetPath), &hMod)) {
+        wchar_t modPath[MAX_PATH] = {};
+        if (GetModuleFileNameW(hMod, modPath, MAX_PATH)) {
+            wchar_t* pSlash = wcsrchr(modPath, L'\\');
+            if (pSlash) {
+                *pSlash = L'\0';
+                std::wstring p1 = std::wstring(modPath) + L"\\Assets\\" + filename;
+                if (GetFileAttributesW(p1.c_str()) != INVALID_FILE_ATTRIBUTES) return p1;
+
+                std::wstring p2 = std::wstring(modPath) + L"\\..\\Assets\\" + filename;
+                if (GetFileAttributesW(p2.c_str()) != INVALID_FILE_ATTRIBUTES) return p2;
+            }
+        }
+    }
+
+    // 3. User APPDATA
+    wchar_t envAppData[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"APPDATA", envAppData, MAX_PATH)) {
+        std::wstring p = std::wstring(envAppData) + L"\\Windhawk\\Assets\\CMFBuds\\" + filename;
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+    }
+
+    if (envProgramData[0] != L'\0') {
+        return std::wstring(envProgramData) + L"\\Windhawk\\Assets\\CMFBuds\\" + filename;
+    }
+    return L"C:\\ProgramData\\Windhawk\\Assets\\CMFBuds\\" + std::wstring(filename);
+}
+
+// --- WIC Bitmap Loader for Direct2D (Anti-Aliased Downsampling, Never Locks Files) ---
+static ID2D1Bitmap* LoadBitmapFromFile(ID2D1RenderTarget* pRT, IWICImagingFactory* pWIC, const wchar_t* path, UINT maxDim = 0) {
+    if (!pRT || !pWIC || !path) return nullptr;
+
+    FILE* f = _wfopen(path, L"rb");
+    if (!f) return nullptr;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 16 * 1024 * 1024) {
+        fclose(f);
+        return nullptr;
+    }
+
+    std::vector<BYTE> buf(static_cast<size_t>(sz));
+    size_t readBytes = fread(buf.data(), 1, static_cast<size_t>(sz), f);
+    fclose(f);
+    if (readBytes != static_cast<size_t>(sz)) return nullptr;
+
+    IWICStream* pStream = nullptr;
+    IWICBitmapDecoder* pDec = nullptr;
+    IWICBitmapFrameDecode* pFrame = nullptr;
+    IWICBitmapScaler* pScaler = nullptr;
+    IWICFormatConverter* pConv = nullptr;
+    ID2D1Bitmap* pBmp = nullptr;
+
+    if (SUCCEEDED(pWIC->CreateStream(&pStream)) &&
+        SUCCEEDED(pStream->InitializeFromMemory(buf.data(), static_cast<DWORD>(buf.size()))) &&
+        SUCCEEDED(pWIC->CreateDecoderFromStream(pStream, nullptr, WICDecodeMetadataCacheOnLoad, &pDec)) &&
+        SUCCEEDED(pDec->GetFrame(0, &pFrame))) {
+
+        IWICBitmapSource* pSource = pFrame;
+        UINT origW = 0, origH = 0;
+        if (maxDim > 0 && SUCCEEDED(pFrame->GetSize(&origW, &origH)) && (origW > maxDim || origH > maxDim)) {
+            float scale = static_cast<float>(maxDim) / static_cast<float>((std::max)(origW, origH));
+            UINT targetW = (std::max)(1u, static_cast<UINT>(origW * scale + 0.5f));
+            UINT targetH = (std::max)(1u, static_cast<UINT>(origH * scale + 0.5f));
+            if (SUCCEEDED(pWIC->CreateBitmapScaler(&pScaler)) &&
+                SUCCEEDED(pScaler->Initialize(pFrame, targetW, targetH, WICBitmapInterpolationModeFant))) {
+                pSource = pScaler;
+            }
+        }
+
+        if (SUCCEEDED(pWIC->CreateFormatConverter(&pConv)) &&
+            SUCCEEDED(pConv->Initialize(pSource, GUID_WICPixelFormat32bppPBGRA,
+                                        WICBitmapDitherTypeNone, nullptr, 0.0f, WICBitmapPaletteTypeCustom))) {
+            pRT->CreateBitmapFromWicBitmap(pConv, nullptr, &pBmp);
+        }
+    }
+
+    SafeRelease(pConv);
+    SafeRelease(pScaler);
+    SafeRelease(pFrame);
+    SafeRelease(pDec);
+    SafeRelease(pStream);
+    return pBmp;
+}
+
+// --- CRC16 Modbus Utility ---
+static unsigned short CalculateModbusCrc(const unsigned char* data, size_t length) {
+    unsigned short crc = 0xFFFF;
+    for (size_t i = 0; i < length; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 1) ? static_cast<unsigned short>((crc >> 1) ^ 0xA001)
+                            : static_cast<unsigned short>(crc >> 1);
+        }
+    }
+    return crc;
+}
+
+// --- Parse MAC String to 6-byte Array ---
+static bool ParseMacString(const std::wstring& macStr, unsigned char outMac[6]) {
+    std::wstring clean;
+    clean.reserve(12);
+    for (wchar_t ch : macStr) {
+        if (iswxdigit(ch)) {
+            clean += towupper(ch);
+        } else if (ch != L':' && ch != L'-' && !iswspace(ch)) {
+            return false;
+        }
+    }
+    if (clean.length() != 12) return false;
+    for (int i = 0; i < 6; ++i) {
+        wchar_t byteHex[3] = { clean[i * 2], clean[i * 2 + 1], 0 };
+        outMac[i] = static_cast<unsigned char>(wcstoul(byteHex, nullptr, 16));
+    }
+    return true;
+}
+
+// --- Auto-Detect Paired CMF/Nothing Buds from Registry ---
+// Improvement (v1.3.0): Uses RegEnumKeyExW, proper UTF-8 conversion for BTHPORT
+// REG_BINARY device names, and returns empty instead of a hardcoded fallback MAC.
+static std::wstring DetectPairedBudsMac(std::wstring& outFriendlyName) {
+    HKEY hKey = nullptr;
+    const wchar_t* subKey = L"SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices";
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return L"";
+    }
+
+    wchar_t nameBuf[256] = {};
+    DWORD index = 0;
+    std::wstring foundMac;
+
+    for (;;) {
+        DWORD nameLen = ARRAYSIZE(nameBuf);
+        if (RegEnumKeyExW(hKey, index++, nameBuf, &nameLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+            break;
+        }
+
+        HKEY hDevKey = nullptr;
+        if (RegOpenKeyExW(hKey, nameBuf, 0, KEY_READ, &hDevKey) != ERROR_SUCCESS) {
+            continue;
+        }
+
+        unsigned char devNameBytes[512] = {};
+        DWORD dataSize = sizeof(devNameBytes);
+        DWORD type = 0;
+        if (RegQueryValueExW(hDevKey, L"Name", nullptr, &type, devNameBytes, &dataSize) == ERROR_SUCCESS && dataSize > 0) {
+            std::wstring devName;
+            if (type == REG_SZ || type == REG_EXPAND_SZ) {
+                size_t wlen = dataSize / sizeof(wchar_t);
+                const wchar_t* wptr = reinterpret_cast<const wchar_t*>(devNameBytes);
+                while (wlen > 0 && wptr[wlen - 1] == L'\0') --wlen;
+                devName.assign(wptr, wlen);
+            } else {
+                devName = Utf8ToWide(reinterpret_cast<const char*>(devNameBytes), dataSize);
+            }
+
+            std::wstring lower = devName;
+            for (auto& c : lower) c = towlower(c);
+
+            if (lower.find(L"buds pro 2") != std::wstring::npos ||
+                lower.find(L"cmf buds") != std::wstring::npos ||
+                lower.find(L"nothing") != std::wstring::npos) {
+                if (nameLen == 12) {
+                    foundMac.clear();
+                    foundMac.reserve(17);
+                    for (size_t i = 0; i < 6; ++i) {
+                        if (i > 0) foundMac += L":";
+                        foundMac += towupper(nameBuf[i * 2]);
+                        foundMac += towupper(nameBuf[i * 2 + 1]);
+                    }
+                    if (!devName.empty()) outFriendlyName = devName;
+                    RegCloseKey(hDevKey);
+                    break;
+                }
+            }
+        }
+        RegCloseKey(hDevKey);
+    }
+
+    RegCloseKey(hKey);
+    return foundMac;
+}
+
+// --- Non-Blocking RFCOMM Send (Called Exclusively from Worker Thread) ---
+// Improvement (v1.3.0): Handles partial writes and WSAEWOULDBLOCK within a 500 ms budget.
+static bool SendRfcommPacket(SOCKET s, unsigned char& opId, unsigned short command,
+                             const unsigned char* payload = nullptr, size_t payloadLen = 0) {
+    if (s == INVALID_SOCKET || payloadLen > 512) return false;
+
+    const size_t totalLen = 8 + payloadLen + 2;
+    std::vector<unsigned char> pkt(totalLen);
+    pkt[0] = 0x55;
+    pkt[1] = 0x60;
+    pkt[2] = 0x01;
+    pkt[3] = static_cast<unsigned char>(command & 0xFF);
+    pkt[4] = static_cast<unsigned char>((command >> 8) & 0xFF);
+    pkt[5] = static_cast<unsigned char>(payloadLen & 0xFF);
+    pkt[6] = static_cast<unsigned char>((payloadLen >> 8) & 0xFF);
+    pkt[7] = ++opId;
+    if (opId >= 250) opId = 1;
+
+    if (payloadLen > 0 && payload != nullptr) {
+        memcpy(&pkt[8], payload, payloadLen);
+    }
+
+    unsigned short crc = CalculateModbusCrc(pkt.data(), 8 + payloadLen);
+    pkt[8 + payloadLen] = static_cast<unsigned char>(crc & 0xFF);
+    pkt[8 + payloadLen + 1] = static_cast<unsigned char>((crc >> 8) & 0xFF);
+
+    size_t sentTotal = 0;
+    const ULONGLONG deadline = GetTickCount64() + 500;
+    while (sentTotal < totalLen) {
+        int sent = send(s, reinterpret_cast<const char*>(pkt.data() + sentTotal),
+                        static_cast<int>(totalLen - sentTotal), 0);
+        if (sent > 0) {
+            sentTotal += static_cast<size_t>(sent);
+            continue;
+        }
+        if (sent == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
+            if (WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) return false;
+            ULONGLONG now = GetTickCount64();
+            if (now >= deadline) return false;
+            fd_set writeSet;
+            FD_ZERO(&writeSet);
+            FD_SET(s, &writeSet);
+            ULONGLONG remMs = deadline - now;
+            timeval tv = { static_cast<long>(remMs / 1000), static_cast<long>((remMs % 1000) * 1000) };
+            int sel = select(0, nullptr, &writeSet, nullptr, &tv);
+            if (sel <= 0) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static void ParseBatteryFrame(const unsigned char* p, size_t len) {
+    if (len < 1) return;
+    int count = p[0];
+    bool hasL = false, hasR = false, hasC = false;
+    int l = -1, r = -1, c = -1;
+    bool cl = false, cr = false, cc = false;
+
+    for (int i = 0; i < count; ++i) {
+        size_t o = 1 + static_cast<size_t>(i) * 2;
+        if (o + 1 >= len) break;
+        unsigned char id = p[o];
+        unsigned char v = p[o + 1];
+        int lvl = v & 0x7F;
+        bool chg = (v & 0x80) != 0;
+
+        // Values > 100 (e.g., 0x7F / 127) mean absent/unknown; clear instead of rendering 127%.
+        switch (id) {
+            case 0x02:
+                hasL = true;
+                if (lvl <= 100) { l = lvl; cl = chg; } else { l = -1; cl = false; }
+                break;
+            case 0x03:
+                hasR = true;
+                if (lvl <= 100) { r = lvl; cr = chg; } else { r = -1; cr = false; }
+                break;
+            case 0x04:
+                hasC = true;
+                if (lvl <= 100) { c = lvl; cc = chg; } else { c = -1; cc = false; }
+                break;
+        }
+    }
+
+    bool changed = false;
+    {
+        std::unique_lock<std::shared_mutex> lock(g_stateMutex);
+        if (hasL && (g_state.batteryLeft != l || g_state.chargingLeft != cl)) {
+            g_state.batteryLeft = l;
+            g_state.chargingLeft = cl;
+            changed = true;
+        }
+        if (hasR && (g_state.batteryRight != r || g_state.chargingRight != cr)) {
+            g_state.batteryRight = r;
+            g_state.chargingRight = cr;
+            changed = true;
+        }
+        if (hasC && (g_state.batteryCase != c || g_state.chargingCase != cc)) {
+            g_state.batteryCase = c;
+            g_state.chargingCase = cc;
+            changed = true;
+        }
+        bool newHasData = (g_state.batteryLeft >= 0 || g_state.batteryRight >= 0);
+        if (g_state.hasData != newHasData) {
+            g_state.hasData = newHasData;
+            changed = true;
+        }
+        g_state.lastUpdated = time(nullptr);
+    }
+
+    // Only wake the UI thread when visible state actually changed.
+    if (changed) {
+        WriteDebugLog(L"ParseBatteryFrame: updated L=%d(%d) R=%d(%d) C=%d(%d)",
+                      l, static_cast<int>(cl), r, static_cast<int>(cr), c, static_cast<int>(cc));
+        PostDataUpdated();
+    }
+}
+
+static void ParseAncFrame(unsigned short cmd, const unsigned char* p, size_t len) {
+    if (len < 1) return;
+
+    // 0x401E (RespAnc, len=6): [02 01 00 01 wireVal 00] -> wireVal at p[4]
+    // 0xE003 (EventAnc, len=3): [01 wireVal 00] -> wireVal at p[1]
+    unsigned char raw = 0x05;
+    if (cmd == 0x401E) {
+        if (len >= 5) raw = p[4];
+        else if (len >= 2) raw = p[1];
+        else raw = p[0];
+    } else {
+        if (len >= 2) raw = p[1];
+        else raw = p[0];
+    }
+
+    int mode = 3; // Default Off
+    if (raw == 0x05) mode = 3;
+    else if (raw == 0x07) mode = 2;
+    else if (raw >= 0x01 && raw <= 0x04) mode = 1;
+
+    bool changed = false;
+    {
+        std::unique_lock<std::shared_mutex> lock(g_stateMutex);
+        if (g_state.ancMode != mode) {
+            g_state.ancMode = mode;
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        WriteDebugLog(L"ParseAncFrame: cmd=0x%04X, len=%zu, raw=0x%02X -> mode=%d",
+                      cmd, len, static_cast<unsigned int>(raw), mode);
+        PostDataUpdated();
+    }
+}
+
+static bool WaitStopOrWake(DWORD ms) {
+    HANDLE handles[2] = { g_stopEvent, g_wakeEvent };
+    DWORD r = WaitForMultipleObjects(2, handles, FALSE, ms);
+    return (r == WAIT_OBJECT_0);
+}
+
+static void SetDisconnectedStateAndNotify() {
+    bool wasConnected = false;
+    {
+        std::unique_lock<std::shared_mutex> lock(g_stateMutex);
+        wasConnected = g_state.connected || g_state.hasData;
+        ResetConnectionStateLocked(g_state);
+    }
+    if (wasConnected) {
+        WriteDebugLog(L"BluetoothWorkerProc: DISCONNECTED, state cleared");
+        PostDataUpdated();
+    }
+}
+
+// --- Event-Driven Bluetooth RFCOMM Worker Thread ---
+// Improvement (v1.3.0): Uses WSAEventSelect + WSAWaitForMultipleEvents for ~0% idle
+// CPU, instant FD_CLOSE/stop/wake handling, OS ACL link checks, and heartbeat timeouts.
+static void BluetoothWorkerProc() {
+    static const DWORD LINK_CHECK_INTERVAL_MS = 2000;
+    static const DWORD POLL_REPLY_TIMEOUT_MS = 5000;
+
+    WriteDebugLog(L"BluetoothWorkerProc: started");
+    WSADATA wsaData;
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+        WriteDebugLog(L"BluetoothWorkerProc: WSAStartup failed");
+        return;
+    }
+
+    HMODULE hBthProps = LoadLibraryW(L"bthprops.cpl");
+    pfnBluetoothGetDeviceInfo pGetDevInfo = hBthProps
+        ? reinterpret_cast<pfnBluetoothGetDeviceInfo>(GetProcAddress(hBthProps, "BluetoothGetDeviceInfo"))
+        : nullptr;
+    WriteDebugLog(L"BluetoothWorkerProc: BluetoothGetDeviceInfo=%p", pGetDevInfo);
+
+    uint64_t cachedSettingsVersion = 0;
+    std::wstring cachedMac;
+    std::wstring cachedFriendlyName = L"CMF Buds Pro 2";
+    unsigned char opId = 1;
+
+    while (WaitForSingleObject(g_stopEvent, 0) == WAIT_TIMEOUT) {
+        uint64_t curVersion = g_btSettingsVersion.load(std::memory_order_acquire);
+        std::wstring configuredMac;
+        int pollInterval = 30;
+        {
+            std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
+            configuredMac = g_settings.deviceMac;
+            pollInterval = (g_settings.pollIntervalSec >= 5) ? g_settings.pollIntervalSec : 30;
+        }
+
+        if (curVersion != cachedSettingsVersion) {
+            cachedSettingsVersion = curVersion;
+            cachedMac.clear();
+            cachedFriendlyName = L"CMF Buds Pro 2";
+        }
+
+        const bool isAuto = configuredMac.empty() || _wcsicmp(configuredMac.c_str(), L"auto") == 0;
+        if (isAuto) {
+            if (cachedMac.empty()) {
+                cachedMac = DetectPairedBudsMac(cachedFriendlyName);
+            }
+        } else {
+            cachedMac = configuredMac;
+        }
+
+        unsigned char macBytes[6] = {};
+        if (cachedMac.empty() || !ParseMacString(cachedMac, macBytes)) {
+            SetDisconnectedStateAndNotify();
+            if (WaitStopOrWake(5000)) break;
+            g_forceSyncRequested.store(false, std::memory_order_release);
+            continue;
+        }
+
+        // Fast kernel link-state check: avoid RFCOMM connect() when buds are disconnected
+        const bool manualRetry = g_forceSyncRequested.exchange(false, std::memory_order_acq_rel);
+        BtLinkState linkState = QueryBtLinkState(pGetDevInfo, macBytes);
+        if (linkState == BtLinkState::Disconnected && !manualRetry) {
+            SetDisconnectedStateAndNotify();
+            if (isAuto) {
+                cachedMac.clear(); // Allow picking up newly paired CMF/Nothing buds
+            }
+            if (WaitStopOrWake(LINK_CHECK_INTERVAL_MS)) break;
+            continue;
+        }
+
+        WriteDebugLog(L"BluetoothWorkerProc: connecting to %ls (%ls)", cachedMac.c_str(), cachedFriendlyName.c_str());
+
+        SOCKET s = socket(32 /*AF_BTH*/, SOCK_STREAM, 3 /*BTHPROTO_RFCOMM*/);
+        if (s == INVALID_SOCKET) {
+            SetDisconnectedStateAndNotify();
+            if (WaitStopOrWake(3000)) break;
+            continue;
+        }
+
+        WSAEVENT hSockEvent = WSACreateEvent();
+        if (hSockEvent == WSA_INVALID_EVENT ||
+            WSAEventSelect(s, hSockEvent, FD_CONNECT | FD_READ | FD_CLOSE) == SOCKET_ERROR) {
+            if (hSockEvent != WSA_INVALID_EVENT) WSACloseEvent(hSockEvent);
+            closesocket(s);
+            SetDisconnectedStateAndNotify();
+            if (WaitStopOrWake(3000)) break;
+            continue;
+        }
+
+        unsigned char sa[30] = {};
+        sa[0] = 32; // AF_BTH
+        for (int i = 0; i < 6; ++i) sa[2 + i] = macBytes[5 - i];
+        // Nothing/CMF control service UUID; port stays 0 so Windows resolves the RFCOMM channel
+        const GUID svc = { 0xaeac4a03, 0xdff5, 0x498f, { 0x84, 0x3a, 0x34, 0x48, 0x7c, 0xf1, 0x33, 0xeb } };
+        memcpy(sa + 10, &svc, sizeof(svc));
+
+        bool connected = false;
+        int lastErr = 0;
+        int rc = connect(s, reinterpret_cast<const sockaddr*>(sa), sizeof(sa));
+        if (rc == 0) {
+            connected = true;
+        } else {
+            int err = WSAGetLastError();
+            if (err == WSAEWOULDBLOCK) {
+                const ULONGLONG connectDeadline = GetTickCount64() + 10000;
+                HANDLE connHandles[2] = { g_stopEvent, hSockEvent };
+                for (;;) {
+                    ULONGLONG now = GetTickCount64();
+                    if (now >= connectDeadline) {
+                        lastErr = WSAETIMEDOUT;
+                        break;
+                    }
+                    DWORD waitMs = static_cast<DWORD>(connectDeadline - now);
+                    DWORD wr = WSAWaitForMultipleEvents(2, connHandles, FALSE, waitMs, FALSE);
+                    if (wr == WSA_WAIT_EVENT_0) {
+                        lastErr = WSAEINTR;
+                        break;
+                    } else if (wr == WSA_WAIT_EVENT_0 + 1) {
+                        WSANETWORKEVENTS ne = {};
+                        if (WSAEnumNetworkEvents(s, hSockEvent, &ne) == SOCKET_ERROR) {
+                            lastErr = WSAGetLastError();
+                            break;
+                        }
+                        if (ne.lNetworkEvents & FD_CONNECT) {
+                            if (ne.iErrorCode[FD_CONNECT_BIT] == 0) {
+                                connected = true;
+                            } else {
+                                lastErr = ne.iErrorCode[FD_CONNECT_BIT];
+                            }
+                            break;
+                        }
+                        if (ne.lNetworkEvents & FD_CLOSE) {
+                            lastErr = ne.iErrorCode[FD_CLOSE_BIT];
+                            break;
+                        }
+                    } else {
+                        lastErr = WSAETIMEDOUT;
+                        break;
+                    }
+                }
+            } else {
+                lastErr = err;
+            }
+        }
+
+        if (!connected) {
+            WSACloseEvent(hSockEvent);
+            closesocket(s);
+            if (WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) break;
+            WriteDebugLog(L"BluetoothWorkerProc: connect failed to %ls, err=%d", cachedMac.c_str(), lastErr);
+            SetDisconnectedStateAndNotify();
+            if (WaitStopOrWake(3500)) break;
+            continue;
+        }
+
+        WriteDebugLog(L"BluetoothWorkerProc: CONNECTED to %ls", cachedMac.c_str());
+
+        {
+            std::unique_lock<std::shared_mutex> lock(g_stateMutex);
+            ResetConnectionStateLocked(g_state);
+            g_state.connected = true;
+            g_state.deviceMac = cachedMac;
+            g_state.deviceName = cachedFriendlyName;
+        }
+
+        const std::wstring activeConfiguredMac = configuredMac;
+        ULONGLONG now = GetTickCount64();
+        ULONGLONG lastLinkCheckTime = now;
+        ULONGLONG lastPollTime = now;
+        ULONGLONG pollSentTime = now;
+        ULONGLONG pendingAncReadAt = now + 100; // Non-blocking delay before initial 0xC01E query
+        bool awaitingPollReply = true;
+        int pollRetryCount = 0;
+
+        bool linkAlive = SendRfcommPacket(s, opId, 0xC007); // Cmd.Battery
+
+        std::vector<unsigned char> rxBuf;
+        rxBuf.reserve(256);
+        unsigned char tempBuf[1024];
+
+        HANDLE loopHandles[3] = { g_stopEvent, g_wakeEvent, hSockEvent };
+        while (linkAlive) {
+            now = GetTickCount64();
+            DWORD waitMs = LINK_CHECK_INTERVAL_MS;
+            auto clampWait = [&](ULONGLONG deadline) {
+                ULONGLONG d = (deadline > now) ? (deadline - now) : 0;
+                if (d < waitMs) waitMs = static_cast<DWORD>(d);
+            };
+            clampWait(lastLinkCheckTime + LINK_CHECK_INTERVAL_MS);
+            clampWait(lastPollTime + static_cast<ULONGLONG>(pollInterval) * 1000ULL);
+            if (pendingAncReadAt != 0) clampWait(pendingAncReadAt);
+            if (awaitingPollReply) clampWait(pollSentTime + POLL_REPLY_TIMEOUT_MS);
+
+            DWORD wr = WSAWaitForMultipleEvents(3, loopHandles, FALSE, waitMs, FALSE);
+            if (wr == WSA_WAIT_EVENT_0) {
+                linkAlive = false;
+                break;
+            }
+
+            now = GetTickCount64();
+
+            // Apply updated pollInterval live; reconnect immediately if target MAC changed
+            uint64_t latestVer = g_btSettingsVersion.load(std::memory_order_acquire);
+            if (latestVer != cachedSettingsVersion) {
+                std::wstring newMac;
+                int newPoll = 30;
+                {
+                    std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
+                    newMac = g_settings.deviceMac;
+                    newPoll = (g_settings.pollIntervalSec >= 5) ? g_settings.pollIntervalSec : 30;
+                }
+                if (_wcsicmp(newMac.c_str(), activeConfiguredMac.c_str()) != 0) {
+                    WriteDebugLog(L"BluetoothWorkerProc: target MAC changed, reconnecting");
+                    break;
+                }
+                cachedSettingsVersion = latestVer;
+                pollInterval = newPoll;
+            }
+
+            if (wr == WSA_WAIT_EVENT_0 + 1) {
+                // Pending ANC switch requested from UI thread
+                int ancTarget = g_pendingAncMode.exchange(0, std::memory_order_acq_rel);
+                if (ancTarget >= 1 && ancTarget <= 3) {
+                    unsigned char wireVal = (ancTarget == 3) ? 0x05 : (ancTarget == 2) ? 0x07 : 0x01;
+                    unsigned char payload[3] = { 0x01, wireVal, 0x00 };
+                    if (!SendRfcommPacket(s, opId, 0xF00F, payload, sizeof(payload))) {
+                        break;
+                    }
+                    WriteDebugLog(L"Sent ANC switch packet: wireVal=0x%02X, targetMode=%d",
+                                  static_cast<unsigned int>(wireVal), ancTarget);
+                    pendingAncReadAt = now + 120;
+                }
+
+                // Manual force sync requested from UI thread
+                if (g_forceSyncRequested.exchange(false, std::memory_order_acq_rel)) {
+                    if (!SendRfcommPacket(s, opId, 0xC007)) break;
+                    lastPollTime = now;
+                    pollSentTime = now;
+                    awaitingPollReply = true;
+                    pollRetryCount = 0;
+                    pendingAncReadAt = now + 60;
+                }
+            } else if (wr == WSA_WAIT_EVENT_0 + 2) {
+                WSANETWORKEVENTS ne = {};
+                if (WSAEnumNetworkEvents(s, hSockEvent, &ne) == SOCKET_ERROR) {
+                    break;
+                }
+
+                if (ne.lNetworkEvents & FD_READ) {
+                    for (;;) {
+                        int n = recv(s, reinterpret_cast<char*>(tempBuf), sizeof(tempBuf), 0);
+                        if (n > 0) {
+                            rxBuf.insert(rxBuf.end(), tempBuf, tempBuf + n);
+                            size_t offset = 0;
+                            // Cursor-based parsing + magic header, length bound, and CRC-16/MODBUS validation
+                            while (offset + 10 <= rxBuf.size()) {
+                                const unsigned char* frame = rxBuf.data() + offset;
+                                if (frame[0] != 0x55 || frame[1] != 0x60) {
+                                    ++offset;
+                                    continue;
+                                }
+                                size_t pLen = static_cast<size_t>(frame[5]) | (static_cast<size_t>(frame[6]) << 8);
+                                if (pLen > 512) {
+                                    ++offset;
+                                    continue;
+                                }
+                                size_t frameLen = 8 + pLen + 2;
+                                if (offset + frameLen > rxBuf.size()) {
+                                    break;
+                                }
+
+                                unsigned short expectedCrc = static_cast<unsigned short>(
+                                    frame[8 + pLen] | (frame[9 + pLen] << 8));
+                                unsigned short actualCrc = CalculateModbusCrc(frame, 8 + pLen);
+                                if (actualCrc != expectedCrc) {
+                                    WriteDebugLog(L"CRC mismatch: got=0x%04X expected=0x%04X, resyncing",
+                                                  actualCrc, expectedCrc);
+                                    ++offset;
+                                    continue;
+                                }
+
+                                unsigned short cmd = static_cast<unsigned short>(frame[3] | (frame[4] << 8));
+                                const unsigned char* payload = frame + 8;
+
+                                if (cmd == 0x4007 || cmd == 0xE001) {
+                                    awaitingPollReply = false;
+                                    pollRetryCount = 0;
+                                    ParseBatteryFrame(payload, pLen);
+                                } else if (cmd == 0x401E || cmd == 0xE003) {
+                                    ParseAncFrame(cmd, payload, pLen);
+                                }
+
+                                offset += frameLen;
+                            }
+
+                            if (offset > 0) {
+                                rxBuf.erase(rxBuf.begin(), rxBuf.begin() + static_cast<ptrdiff_t>(offset));
+                            }
+                            if (rxBuf.size() > 4096) {
+                                rxBuf.clear();
+                            }
+                        } else if (n == 0) {
+                            linkAlive = false;
+                            break;
+                        } else {
+                            int err = WSAGetLastError();
+                            if (err != WSAEWOULDBLOCK) {
+                                linkAlive = false;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if (ne.lNetworkEvents & FD_CLOSE) {
+                    linkAlive = false;
+                }
+            }
+
+            if (!linkAlive) break;
+
+            // Periodic OS ACL link-state check (catches silent disconnect / closed case lid quickly)
+            if (now - lastLinkCheckTime >= LINK_CHECK_INTERVAL_MS) {
+                lastLinkCheckTime = now;
+                if (QueryBtLinkState(pGetDevInfo, macBytes) == BtLinkState::Disconnected) {
+                    WriteDebugLog(L"BluetoothWorkerProc: OS reports device disconnected");
+                    break;
+                }
+            }
+
+            if (pendingAncReadAt != 0 && now >= pendingAncReadAt) {
+                pendingAncReadAt = 0;
+                if (!SendRfcommPacket(s, opId, 0xC01E)) break;
+            }
+
+            // Heartbeat timeout fallback (1 retry, then treat as disconnected)
+            if (awaitingPollReply && (now - pollSentTime >= POLL_REPLY_TIMEOUT_MS)) {
+                if (pollRetryCount == 0) {
+                    pollRetryCount = 1;
+                    pollSentTime = now;
+                    if (!SendRfcommPacket(s, opId, 0xC007)) break;
+                } else {
+                    WriteDebugLog(L"BluetoothWorkerProc: heartbeat timed out, closing link");
+                    break;
+                }
+            }
+
+            // Scheduled background poll
+            if (now - lastPollTime >= static_cast<ULONGLONG>(pollInterval) * 1000ULL) {
+                if (!SendRfcommPacket(s, opId, 0xC007)) break;
+                lastPollTime = now;
+                pollSentTime = now;
+                awaitingPollReply = true;
+                pollRetryCount = 0;
+                pendingAncReadAt = now + 60;
+            }
+        }
+
+        WSACloseEvent(hSockEvent);
+        closesocket(s);
+        SetDisconnectedStateAndNotify();
+
+        if (WaitStopOrWake(2500)) break;
+    }
+
+    if (hBthProps) FreeLibrary(hBthProps);
+    WSACleanup();
+    WriteDebugLog(L"BluetoothWorkerProc: exited");
+}
+
+// --- Fullscreen & Visibility Helpers ---
+static bool IsFullScreenBlockingTaskbar(HWND hTaskbar) {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    if (fg == GetDesktopWindow() || fg == GetShellWindow()) return false;
+    if (fg == g_hTaskbarPillWnd || fg == g_hFlyoutWnd || fg == g_hTrayWnd.load(std::memory_order_relaxed)) return false;
+
+    if (hTaskbar && (fg == hTaskbar || IsChild(hTaskbar, fg))) return false;
+    if (!IsWindowVisible(fg) || IsIconic(fg)) return false;
+
+    wchar_t cls[64] = {};
+    GetClassNameW(fg, cls, ARRAYSIZE(cls));
+    if (wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+        wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+        wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+        wcscmp(cls, L"Progman") == 0 ||
+        wcscmp(cls, L"WorkerW") == 0 ||
+        wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
+        wcscmp(cls, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0 ||
+        wcscmp(cls, L"NotifyIconOverflowWindow") == 0) {
+        return false;
+    }
+
+    HMONITOR mon = MonitorFromWindow(hTaskbar ? hTaskbar : fg, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(mi) };
+    if (!GetMonitorInfoW(mon, &mi)) return false;
+
+    RECT fgRect = {};
+    if (!GetWindowRect(fg, &fgRect)) return false;
+
+    return (fgRect.left <= mi.rcMonitor.left &&
+            fgRect.top <= mi.rcMonitor.top &&
+            fgRect.right >= mi.rcMonitor.right &&
+            fgRect.bottom >= mi.rcMonitor.bottom);
+}
+
+// Improvement (v1.3.0): Centralized connected-only visibility gate.
+// Now properly honors showTaskbarPill as well as hideWhenDisconnected.
+static bool ShouldRunTaskbarTimer(const ModSettings& settings, const BudsBatteryState& state) {
+    if (!settings.showTaskbarPill) return false;
+    if (settings.hideWhenDisconnected && (!state.connected || !state.hasData)) return false;
+    return true;
+}
+
+static bool ShouldShowTaskbarPill(const ModSettings& settings, const BudsBatteryState& state,
+                                  HWND hTaskbar, bool* outFullscreen = nullptr) {
+    if (outFullscreen) *outFullscreen = false;
+    if (!ShouldRunTaskbarTimer(settings, state)) return false;
+    if (!hTaskbar || !IsWindow(hTaskbar) || !IsWindowVisible(hTaskbar)) return false;
+    bool fs = IsFullScreenBlockingTaskbar(hTaskbar);
+    if (outFullscreen) *outFullscreen = fs;
+    return !fs;
+}
+
+// Stops the 1s UI tick timer while offline/disabled for zero idle wakeups.
+static void SyncTaskbarTimer(HWND hTray, const ModSettings& settings, const BudsBatteryState& state) {
+    if (!hTray || !IsWindow(hTray)) return;
+    bool needTimer = ShouldRunTaskbarTimer(settings, state);
+    if (needTimer && !g_tickTimerActive) {
+        SetTimer(hTray, IDT_UI_TICK_TIMER, 1000, nullptr);
+        g_tickTimerActive = true;
+    } else if (!needTimer && g_tickTimerActive) {
+        KillTimer(hTray, IDT_UI_TICK_TIMER);
+        g_tickTimerActive = false;
+    }
+}
+
+static void HidePill(bool hideFlyout) {
+    if (g_hTaskbarPillWnd && IsWindow(g_hTaskbarPillWnd) && IsWindowVisible(g_hTaskbarPillWnd)) {
+        ShowWindow(g_hTaskbarPillWnd, SW_HIDE);
+    }
+    g_pillHovered = false;
+    g_pillLastX = -9999;
+    g_pillLastY = -9999;
+    g_pillLastW = 0;
+    g_pillLastH = 0;
+
+    if (hideFlyout && g_hFlyoutWnd && IsWindow(g_hFlyoutWnd) && IsWindowVisible(g_hFlyoutWnd)) {
+        ShowWindow(g_hFlyoutWnd, SW_HIDE);
+        g_flyoutHoveredBtn = 0;
+        g_flyoutPressedBtn = 0;
+    }
+}
+
+// Walk upward from hWnd; only re-assert HWND_TOPMOST if Shell_TrayWnd rose above it.
+static bool IsTaskbarAboveWindow(HWND hWnd, HWND hTaskbar) {
+    HWND cur = GetWindow(hWnd, GW_HWNDPREV);
+    for (int i = 0; i < 64 && cur; ++i) {
+        if (cur == hTaskbar) return true;
+        cur = GetWindow(cur, GW_HWNDPREV);
+    }
+    return false;
+}
+
+// --- Pill Geometry Helpers (single source of truth for width & layout) ---
+static float CalcPillItemWidthDip(bool charging) {
+    return 20.0f + 4.0f + (charging ? 52.0f : 40.0f);
+}
+
+static float CalcPillWidthDip(const BudsBatteryState& state, bool showCase) {
+    float w = 6.0f + CalcPillItemWidthDip(state.chargingLeft) + CalcPillItemWidthDip(state.chargingRight);
+    if (showCase && state.batteryCase >= 0) {
+        w += CalcPillItemWidthDip(state.chargingCase);
+    }
+    return w + 4.0f;
+}
+
+// --- Position and Place Pill Seamlessly on Taskbar ---
+static void PositionTaskbarPill(HWND hWnd, bool forceRender) {
+    if (!hWnd || !IsWindow(hWnd)) return;
+
+    // Take consistent locked snapshots (fixes previous unlocked g_state.batteryCase read)
+    ModSettings settings;
+    {
+        std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
+        settings = g_settings;
+    }
+    BudsBatteryState state;
+    {
+        std::shared_lock<std::shared_mutex> lock(g_stateMutex);
+        state = g_state;
+    }
+
+    HWND hTaskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    bool fs = false;
+    if (!ShouldShowTaskbarPill(settings, state, hTaskbar, &fs)) {
+        HidePill(true);
+        return;
+    }
+
+    RECT rcTaskbar = {};
+    if (!GetWindowRect(hTaskbar, &rcTaskbar)) {
+        HidePill(false);
+        return;
+    }
+
+    int tbH = rcTaskbar.bottom - rcTaskbar.top;
+    if (tbH <= 0) tbH = 48;
+
+    float s = UiScale(hWnd);
+    int pillW = static_cast<int>(std::ceil(CalcPillWidthDip(state, settings.showCaseBattery) * s));
+    int pillH = static_cast<int>(std::ceil(34.0f * s));
+
+    int x = rcTaskbar.left + settings.pillLeftOffset;
+    if (settings.pillPosition == L"left_auto") {
+        // Fix (v1.3.0): Track widgetsRight in a dedicated struct instead of mutating rcTaskbar.right.
+        struct WidgetsSearchCtx {
+            int tbLeft;
+            int widgetsRight;
+        };
+        WidgetsSearchCtx ctx = { rcTaskbar.left, rcTaskbar.left };
+        EnumChildWindows(hTaskbar, [](HWND hChild, LPARAM lParam) -> BOOL {
+            if (!IsWindowVisible(hChild)) return TRUE;
+            auto* pCtx = reinterpret_cast<WidgetsSearchCtx*>(lParam);
+            RECT r = {};
+            if (GetWindowRect(hChild, &r)) {
+                int w = r.right - r.left;
+                if (r.left >= pCtx->tbLeft - 5 && r.left <= pCtx->tbLeft + 30 && w > 60 && w < 320) {
+                    if (r.right > pCtx->widgetsRight) {
+                        pCtx->widgetsRight = r.right;
+                    }
+                }
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+
+        if (ctx.widgetsRight > rcTaskbar.left + 50) {
+            x = ctx.widgetsRight + static_cast<int>(8 * s) + settings.pillLeftOffset;
+        }
+    } else if (settings.pillPosition == L"tray_left") {
+        // Improvement (v1.3.0): Anchor dynamically to TrayNotifyWnd instead of a fixed 240px offset.
+        HWND hTrayNotify = FindWindowExW(hTaskbar, nullptr, L"TrayNotifyWnd", nullptr);
+        RECT rcTray = {};
+        if (hTrayNotify && IsWindowVisible(hTrayNotify) && GetWindowRect(hTrayNotify, &rcTray) &&
+            rcTray.left > rcTaskbar.left + pillW) {
+            x = rcTray.left - pillW - settings.pillLeftOffset;
+        } else {
+            x = rcTaskbar.right - pillW - static_cast<int>(240 * s) + settings.pillLeftOffset;
+        }
+    }
+
+    int y = rcTaskbar.top + (tbH - pillH) / 2 + settings.pillYOffset;
+
+    if (x < rcTaskbar.left + 4) x = rcTaskbar.left + 4;
+    if (x + pillW > rcTaskbar.right - 4) x = rcTaskbar.right - pillW - 4;
+
+    bool changed = (g_pillLastX != x || g_pillLastY != y || g_pillLastW != pillW || g_pillLastH != pillH);
+    bool isVisible = IsWindowVisible(hWnd) != FALSE;
+
+    if (changed || !isVisible) {
+        g_pillLastX = x;
+        g_pillLastY = y;
+        g_pillLastW = pillW;
+        g_pillLastH = pillH;
+        WriteDebugLog(L"PositionTaskbarPill: Showing at (%d, %d, %d, %d), connected=%d, hasData=%d",
+                      x, y, pillW, pillH, static_cast<int>(state.connected), static_cast<int>(state.hasData));
+        // Move/resize first while hidden, render exact dimensions, then reveal (prevents 1-frame flash)
+        SetWindowPos(hWnd, HWND_TOPMOST, x, y, pillW, pillH, SWP_NOACTIVATE);
+        RenderPill(hWnd, state, settings.showCaseBattery);
+        if (!isVisible) {
+            ShowWindow(hWnd, SW_SHOWNOACTIVATE);
+        }
+    } else {
+        if (forceRender) {
+            RenderPill(hWnd, state, settings.showCaseBattery);
+        }
+        bool notTopmost = (GetWindowLongPtrW(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
+        if (notTopmost || IsTaskbarAboveWindow(hWnd, hTaskbar)) {
+            SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+// --- Direct2D / DirectWrite Resource Management ---
+static void DiscardTextFormats() {
+    SafeRelease(g_pFmtPill);
+    SafeRelease(g_pFmtFlyoutTitle);
+    SafeRelease(g_pFmtFlyoutPct);
+    SafeRelease(g_pFmtFlyoutStatus);
+    SafeRelease(g_pFmtFlyoutLabel);
+    SafeRelease(g_pFmtFlyoutBtn);
+}
+
+static void EnsureTextFormats() {
+    if (!g_pDWriteFactory) return;
+
+    if (!g_pFmtPill) {
+        g_pDWriteFactory->CreateTextFormat(L"Ndot 57", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                           DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                           13.0f, L"en-us", &g_pFmtPill);
+        if (!g_pFmtPill) {
+            g_pDWriteFactory->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                               12.0f, L"en-us", &g_pFmtPill);
+        }
+        if (g_pFmtPill) {
+            g_pFmtPill->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            g_pFmtPill->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+    }
+
+    auto initCenterFmt = [&](IDWriteTextFormat*& pFmt, const wchar_t* family, DWRITE_FONT_WEIGHT weight, float size) {
+        if (pFmt) return;
+        g_pDWriteFactory->CreateTextFormat(family, nullptr, weight,
+                                           DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                           size, L"en-us", &pFmt);
+        if (pFmt) {
+            pFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            pFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+    };
+
+    initCenterFmt(g_pFmtFlyoutTitle, L"Ndot 57", DWRITE_FONT_WEIGHT_NORMAL, 18.0f);
+    initCenterFmt(g_pFmtFlyoutPct, L"Ndot 57", DWRITE_FONT_WEIGHT_NORMAL, 19.0f);
+    initCenterFmt(g_pFmtFlyoutStatus, L"Segoe UI Variable Text", DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.5f);
+    initCenterFmt(g_pFmtFlyoutLabel, L"NType 82", DWRITE_FONT_WEIGHT_NORMAL, 11.5f);
+    initCenterFmt(g_pFmtFlyoutBtn, L"NType 82", DWRITE_FONT_WEIGHT_NORMAL, 12.0f);
+}
+
+static void DiscardFlyoutResources() {
+    SafeRelease(g_pBmpFlyoutLeft);
+    SafeRelease(g_pBmpFlyoutRight);
+    SafeRelease(g_pBmpFlyoutCase);
+    SafeRelease(g_pFlyoutWhiteBrush);
+    SafeRelease(g_pFlyoutMutedBrush);
+    SafeRelease(g_pFlyoutRedBrush);
+    SafeRelease(g_pFlyoutBarTrackBrush);
+    SafeRelease(g_pFlyoutHoverBrush);
+    SafeRelease(g_pFlyoutPressBrush);
+    SafeRelease(g_pRenderTargetFlyout);
+}
+
+static void DiscardPillResources() {
+    SafeRelease(g_pBmpPillLeft);
+    SafeRelease(g_pBmpPillRight);
+    SafeRelease(g_pBmpPillCase);
+    SafeRelease(g_pPillWhiteBrush);
+    SafeRelease(g_pPillHoverBrush);
+    SafeRelease(g_pDCRenderTargetPill);
+
+    // Fix (v1.3.0): Restore original bitmap before deleting the DIB section.
+    if (g_hPillMemDC && g_hPillOldBmp) {
+        SelectObject(g_hPillMemDC, g_hPillOldBmp);
+        g_hPillOldBmp = nullptr;
+    }
+    if (g_hPillDIB) {
+        DeleteObject(g_hPillDIB);
+        g_hPillDIB = nullptr;
+        g_pPillBits = nullptr;
+    }
+    if (g_hPillMemDC) {
+        DeleteDC(g_hPillMemDC);
+        g_hPillMemDC = nullptr;
+    }
+    g_pillDIBW = 0;
+    g_pillDIBH = 0;
+}
+
+static void DiscardDirect2DResources() {
+    DiscardFlyoutResources();
+    DiscardPillResources();
+}
+
+static void ReloadAssets() {
+    DiscardDirect2DResources();
+    if (g_hTaskbarPillWnd && IsWindow(g_hTaskbarPillWnd) && IsWindowVisible(g_hTaskbarPillWnd)) {
+        RenderPillCurrent(g_hTaskbarPillWnd);
+    }
+    if (g_hFlyoutWnd && IsWindow(g_hFlyoutWnd) && IsWindowVisible(g_hFlyoutWnd)) {
+        InvalidateRect(g_hFlyoutWnd, nullptr, FALSE);
+    }
+}
+
+static HRESULT CreateFlyoutResources(HWND hWnd) {
+    if (g_pRenderTargetFlyout) return S_OK;
+    if (!g_pD2DFactory) return E_FAIL;
+
+    EnsureTextFormats();
+
+    RECT rc = {};
+    GetClientRect(hWnd, &rc);
+    D2D1_SIZE_U size = D2D1::SizeU(
+        static_cast<UINT32>((std::max)(1L, rc.right - rc.left)),
+        static_cast<UINT32>((std::max)(1L, rc.bottom - rc.top)));
+
+    D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties(hWnd, size);
+
+    HRESULT hr = g_pD2DFactory->CreateHwndRenderTarget(rtProps, hwndProps, &g_pRenderTargetFlyout);
+    if (FAILED(hr)) return hr;
+
+    g_pRenderTargetFlyout->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    g_pRenderTargetFlyout->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+    g_pRenderTargetFlyout->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &g_pFlyoutWhiteBrush);
+    g_pRenderTargetFlyout->CreateSolidColorBrush(D2D1::ColorF(0.55f, 0.55f, 0.60f, 1.0f), &g_pFlyoutMutedBrush);
+    g_pRenderTargetFlyout->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.18f, 0.18f, 1.0f), &g_pFlyoutRedBrush);
+    g_pRenderTargetFlyout->CreateSolidColorBrush(D2D1::ColorF(0.18f, 0.18f, 0.22f, 1.0f), &g_pFlyoutBarTrackBrush);
+    g_pRenderTargetFlyout->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f), &g_pFlyoutHoverBrush);
+    g_pRenderTargetFlyout->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), &g_pFlyoutPressBrush);
+
+    std::wstring pathLeft = GetAssetPath(L"espeon_white_left.png");
+    std::wstring pathRight = GetAssetPath(L"espeon_white_right.png");
+    std::wstring pathCase = GetAssetPath(L"espeon_case.png");
+
+    g_pBmpFlyoutLeft = LoadBitmapFromFile(g_pRenderTargetFlyout, g_pWICFactory, pathLeft.c_str(), 256);
+    g_pBmpFlyoutRight = LoadBitmapFromFile(g_pRenderTargetFlyout, g_pWICFactory, pathRight.c_str(), 256);
+    g_pBmpFlyoutCase = LoadBitmapFromFile(g_pRenderTargetFlyout, g_pWICFactory, pathCase.c_str(), 256);
+    WriteDebugLog(L"CreateFlyoutResources: BmpL=%p, BmpR=%p, BmpCase=%p",
+                  g_pBmpFlyoutLeft, g_pBmpFlyoutRight, g_pBmpFlyoutCase);
+
+    return S_OK;
+}
+
+static HRESULT CreatePillResources() {
+    if (g_pDCRenderTargetPill) return S_OK;
+    if (!g_pD2DFactory) return E_FAIL;
+
+    EnsureTextFormats();
+
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        0, 0,
+        D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+        D2D1_FEATURE_LEVEL_DEFAULT);
+
+    HRESULT hr = g_pD2DFactory->CreateDCRenderTarget(&props, &g_pDCRenderTargetPill);
+    if (FAILED(hr)) return hr;
+
+    g_pDCRenderTargetPill->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    g_pDCRenderTargetPill->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+    g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &g_pPillWhiteBrush);
+    g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f), &g_pPillHoverBrush);
+
+    std::wstring pathLeft = GetAssetPath(L"espeon_white_left.png");
+    std::wstring pathRight = GetAssetPath(L"espeon_white_right.png");
+    std::wstring pathCase = GetAssetPath(L"espeon_case.png");
+
+    g_pBmpPillLeft = LoadBitmapFromFile(g_pDCRenderTargetPill, g_pWICFactory, pathLeft.c_str(), 72);
+    g_pBmpPillRight = LoadBitmapFromFile(g_pDCRenderTargetPill, g_pWICFactory, pathRight.c_str(), 72);
+    g_pBmpPillCase = LoadBitmapFromFile(g_pDCRenderTargetPill, g_pWICFactory, pathCase.c_str(), 72);
+    WriteDebugLog(L"CreatePillResources: DCRT=%p, BmpL=%p, BmpR=%p, BmpCase=%p",
+                  g_pDCRenderTargetPill, g_pBmpPillLeft, g_pBmpPillRight, g_pBmpPillCase);
+
+    return S_OK;
+}
+
+// --- Render Taskbar Pill: Pure Transparent Floating Design ---
+static bool RenderPill(HWND hWnd, const BudsBatteryState& state, bool showCase) {
+    if (!hWnd || !IsWindow(hWnd)) return false;
+    if (FAILED(CreatePillResources())) return false;
+    if (!g_pDCRenderTargetPill || !g_pPillWhiteBrush || !g_pPillHoverBrush) return false;
+
+    RECT rc = {};
+    if (!GetWindowRect(hWnd, &rc)) return false;
+    int width = rc.right - rc.left;
+    int height = rc.bottom - rc.top;
+    if (width <= 0 || height <= 0) return false;
+
+    if (!g_hPillMemDC) {
+        g_hPillMemDC = CreateCompatibleDC(nullptr);
+        if (!g_hPillMemDC) return false;
+    }
+
+    if (!g_hPillDIB || g_pillDIBW != width || g_pillDIBH != height) {
+        if (g_hPillOldBmp) {
+            SelectObject(g_hPillMemDC, g_hPillOldBmp);
+            g_hPillOldBmp = nullptr;
+        }
+        if (g_hPillDIB) {
+            DeleteObject(g_hPillDIB);
+            g_hPillDIB = nullptr;
+            g_pPillBits = nullptr;
+        }
+
+        BITMAPINFO bi = {};
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = width;
+        bi.bmiHeader.biHeight = -height; // Top-down
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        g_hPillDIB = CreateDIBSection(g_hPillMemDC, &bi, DIB_RGB_COLORS,
+                                      reinterpret_cast<void**>(&g_pPillBits), nullptr, 0);
+        if (!g_hPillDIB || !g_pPillBits) {
+            g_pillDIBW = 0;
+            g_pillDIBH = 0;
+            return false;
+        }
+        g_hPillOldBmp = SelectObject(g_hPillMemDC, g_hPillDIB);
+        g_pillDIBW = width;
+        g_pillDIBH = height;
+    }
+
+    RECT rcTarget = { 0, 0, width, height };
+    if (FAILED(g_pDCRenderTargetPill->BindDC(g_hPillMemDC, &rcTarget))) {
+        return false;
+    }
+
+    float s = UiScale(hWnd);
+    g_pDCRenderTargetPill->SetDpi(96.0f * s, 96.0f * s);
+    float dipW = width / s;
+    float dipH = height / s;
+
+    g_pDCRenderTargetPill->BeginDraw();
+    g_pDCRenderTargetPill->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+    if (g_pillHovered) {
+        D2D1_ROUNDED_RECT rPill = D2D1::RoundedRect(D2D1::RectF(0.0f, 2.0f, dipW, dipH - 2.0f), 6.0f, 6.0f);
+        g_pDCRenderTargetPill->FillRoundedRectangle(rPill, g_pPillHoverBrush);
+    }
+
+    float curX = 6.0f;
+    const float iconSize = 20.0f;
+    const float iconY = (dipH - iconSize) / 2.0f;
+
+    auto DrawAspectBitmapPill = [&](ID2D1Bitmap* pBmp, float boxX, float boxY, float boxW, float boxH) {
+        if (!pBmp) return;
+        D2D1_SIZE_F sz = pBmp->GetSize();
+        if (sz.width <= 0.0f || sz.height <= 0.0f) return;
+        float scale = (std::min)(boxW / sz.width, boxH / sz.height);
+        float dw = sz.width * scale;
+        float dh = sz.height * scale;
+        float dx = boxX + (boxW - dw) / 2.0f;
+        float dy = boxY + (boxH - dh) / 2.0f;
+        g_pDCRenderTargetPill->DrawBitmap(pBmp, D2D1::RectF(dx, dy, dx + dw, dy + dh),
+                                          1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    };
+
+    auto DrawBudItem = [&](ID2D1Bitmap* pBmp, int pct, bool charging) {
+        DrawAspectBitmapPill(pBmp, curX, iconY, iconSize, iconSize);
+        const float textW = charging ? 52.0f : 40.0f;
+        const float textX = curX + iconSize + 4.0f;
+
+        wchar_t str[16];
+        if (pct >= 0) {
+            if (charging) swprintf_s(str, L"%d%%⚡", pct);
+            else swprintf_s(str, L"%d%%", pct);
+        } else {
+            swprintf_s(str, L"--%%");
+        }
+
+        if (g_pFmtPill) {
+            D2D1_RECT_F txtRc = D2D1::RectF(textX, 0.0f, textX + textW, dipH);
+            g_pDCRenderTargetPill->DrawText(str, static_cast<UINT32>(wcslen(str)), g_pFmtPill, txtRc, g_pPillWhiteBrush);
+        }
+        curX += CalcPillItemWidthDip(charging);
+    };
+
+    DrawBudItem(g_pBmpPillLeft, state.batteryLeft, state.chargingLeft);
+    DrawBudItem(g_pBmpPillRight, state.batteryRight, state.chargingRight);
+    if (showCase && state.batteryCase >= 0) {
+        DrawBudItem(g_pBmpPillCase, state.batteryCase, state.chargingCase);
+    }
+
+    HRESULT hrEnd = g_pDCRenderTargetPill->EndDraw();
+    if (hrEnd == D2DERR_RECREATE_TARGET) {
+        DiscardPillResources();
+        return false;
+    }
+    if (FAILED(hrEnd)) return false;
+
+    // Alpha=1 is visually invisible but keeps the entire pill clickable for hit-testing
+    const int totalPx = width * height;
+    for (int i = 0; i < totalPx; ++i) {
+        if ((g_pPillBits[i] & 0xFF000000u) == 0u) {
+            g_pPillBits[i] = 0x01000000u;
+        }
+    }
+
+    HDC hdcScreen = GetDC(nullptr);
+    if (!hdcScreen) return false;
+    POINT ptDst = { rc.left, rc.top };
+    POINT ptSrc = { 0, 0 };
+    SIZE sz = { width, height };
+    BLENDFUNCTION blend = {};
+    blend.BlendOp = AC_SRC_OVER;
+    blend.BlendFlags = 0;
+    blend.SourceConstantAlpha = 255;
+    blend.AlphaFormat = AC_SRC_ALPHA;
+
+    UpdateLayeredWindow(hWnd, hdcScreen, &ptDst, &sz, g_hPillMemDC, &ptSrc, 0, &blend, ULW_ALPHA);
+    ReleaseDC(nullptr, hdcScreen);
+    return true;
+}
+
+static bool RenderPillCurrent(HWND hWnd) {
+    BudsBatteryState state;
+    bool showCase = true;
+    {
+        std::shared_lock<std::shared_mutex> lock(g_stateMutex);
+        state = g_state;
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
+        showCase = g_settings.showCaseBattery;
+    }
+    return RenderPill(hWnd, state, showCase);
+}
+
+// --- Taskbar Pill Window Procedure ---
+static LRESULT CALLBACK PillWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_WINDOWPOSCHANGING: {
+            auto* pwp = reinterpret_cast<WINDOWPOS*>(lParam);
+            pwp->hwndInsertAfter = HWND_TOPMOST;
+            return 0;
+        }
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_SETCURSOR: {
+            SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649))); // Hand cursor
+            return TRUE;
+        }
+
+        case WM_MOUSEMOVE: {
+            if (!g_pillHovered) {
+                g_pillHovered = true;
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hWnd, 0 };
+                TrackMouseEvent(&tme);
+                RenderPillCurrent(hWnd);
+            }
+            return 0;
+        }
+
+        case WM_MOUSELEAVE: {
+            if (g_pillHovered) {
+                g_pillHovered = false;
+                RenderPillCurrent(hWnd);
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            ToggleFlyout();
+            return 0;
+        }
+
+        case WM_RBUTTONUP: {
+            POINT pt;
+            GetCursorPos(&pt);
+            HMENU hMenu = CreatePopupMenu();
+            InsertMenuW(hMenu, 0, MF_BYPOSITION | MF_STRING, 201, L"⚡ Reconnect & Sync");
+            InsertMenuW(hMenu, 1, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+            InsertMenuW(hMenu, 2, MF_BYPOSITION | MF_STRING, 202, L"Open Controls Flyout");
+
+            SetForegroundWindow(hWnd);
+            int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                     pt.x, pt.y, 0, hWnd, nullptr);
+            PostMessageW(hWnd, WM_NULL, 0, 0);
+            DestroyMenu(hMenu);
+
+            if (cmd == 201) {
+                ReloadAssets();
+                RequestForceSync();
+            } else if (cmd == 202) {
+                ToggleFlyout();
+            }
+            return 0;
+        }
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            BeginPaint(hWnd, &ps);
+            RenderPillCurrent(hWnd);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+
+        case WM_DESTROY:
+            return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+// --- Flyout Button Layout Helper ---
+struct FlyoutLayout {
+    D2D1_RECT_F ancBtn;
+    D2D1_RECT_F transBtn;
+    D2D1_RECT_F offBtn;
+    D2D1_RECT_F syncBtn;
+};
+
+static FlyoutLayout GetFlyoutLayout(float width) {
+    FlyoutLayout l = {};
+    const float colY = 66.0f;
+    const float imgBoxH = 68.0f;
+    const float ancHeaderY = colY + imgBoxH + 62.0f;
+    const float btnY = ancHeaderY + 22.0f;
+    const float btnW = 104.0f;
+    const float btnH = 36.0f;
+    const float btnGap = 8.0f;
+    const float btnStartX = (width - (btnW * 3.0f + btnGap * 2.0f)) / 2.0f;
+
+    l.ancBtn = D2D1::RectF(btnStartX, btnY, btnStartX + btnW, btnY + btnH);
+    l.transBtn = D2D1::RectF(btnStartX + btnW + btnGap, btnY, btnStartX + (btnW + btnGap) + btnW, btnY + btnH);
+    l.offBtn = D2D1::RectF(btnStartX + (btnW + btnGap) * 2.0f, btnY, btnStartX + (btnW + btnGap) * 2.0f + btnW, btnY + btnH);
+
+    const float footY = btnY + btnH + 18.0f;
+    l.syncBtn = D2D1::RectF(20.0f, footY - 4.0f, width - 20.0f, footY + 24.0f);
+    return l;
+}
+
+static bool PtInRectF(const D2D1_RECT_F& r, float x, float y) {
+    return (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+}
+
+static int GetFlyoutButtonAtPoint(HWND hWnd, int px, int py) {
+    RECT rc = {};
+    GetClientRect(hWnd, &rc);
+    float s = UiScale(hWnd);
+    float width = static_cast<float>(rc.right - rc.left) / s;
+    float x = static_cast<float>(px) / s;
+    float y = static_cast<float>(py) / s;
+    FlyoutLayout l = GetFlyoutLayout(width);
+
+    if (PtInRectF(l.ancBtn, x, y)) return 1;
+    if (PtInRectF(l.transBtn, x, y)) return 2;
+    if (PtInRectF(l.offBtn, x, y)) return 3;
+    if (PtInRectF(l.syncBtn, x, y)) return 4;
+    return 0;
+}
+
+// --- Render Flyout Dashboard: Minimalist Nothing OS Aesthetic ---
+static void RenderFlyout(HWND hWnd) {
+    if (FAILED(CreateFlyoutResources(hWnd))) return;
+    if (!g_pRenderTargetFlyout || !g_pFlyoutWhiteBrush || !g_pFlyoutMutedBrush ||
+        !g_pFlyoutRedBrush || !g_pFlyoutBarTrackBrush || !g_pFlyoutHoverBrush || !g_pFlyoutPressBrush) {
+        return;
+    }
+
+    RECT rc = {};
+    GetClientRect(hWnd, &rc);
+    float s = UiScale(hWnd);
+    g_pRenderTargetFlyout->SetDpi(96.0f * s, 96.0f * s);
+    float width = static_cast<float>(rc.right - rc.left) / s;
+
+    BudsBatteryState state;
+    {
+        std::shared_lock<std::shared_mutex> lock(g_stateMutex);
+        state = g_state;
+    }
+
+    g_pRenderTargetFlyout->BeginDraw();
+    g_pRenderTargetFlyout->Clear(D2D1::ColorF(0.08f, 0.08f, 0.10f, 0.40f));
+
+    auto DrawAspectBitmapFlyout = [&](ID2D1Bitmap* pBmp, float boxX, float boxY, float boxW, float boxH) {
+        if (!pBmp) return;
+        D2D1_SIZE_F sz = pBmp->GetSize();
+        if (sz.width <= 0.0f || sz.height <= 0.0f) return;
+        float scale = (std::min)(boxW / sz.width, boxH / sz.height);
+        float dw = sz.width * scale;
+        float dh = sz.height * scale;
+        float dx = boxX + (boxW - dw) / 2.0f;
+        float dy = boxY + (boxH - dh) / 2.0f;
+        g_pRenderTargetFlyout->DrawBitmap(pBmp, D2D1::RectF(dx, dy, dx + dw, dy + dh),
+                                          1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    };
+
+    // 1. Title
+    if (g_pFmtFlyoutTitle) {
+        D2D1_RECT_F titleRc = D2D1::RectF(0.0f, 16.0f, width, 40.0f);
+        g_pRenderTargetFlyout->DrawText(L"CMF BUDS PRO 2", 14, g_pFmtFlyoutTitle, titleRc, g_pFlyoutWhiteBrush);
+    }
+
+    // 2. Status
+    if (g_pFmtFlyoutStatus) {
+        float dotX = width / 2.0f - 42.0f;
+        float dotY = 50.0f;
+        ID2D1SolidColorBrush* stBrush = state.connected ? g_pFlyoutWhiteBrush : g_pFlyoutMutedBrush;
+        g_pRenderTargetFlyout->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, dotY), 2.5f, 2.5f), stBrush);
+
+        const wchar_t* stStr = state.connected ? L"CONNECTED" : L"OFFLINE";
+        D2D1_RECT_F stRc = D2D1::RectF(0.0f, 43.0f, width, 59.0f);
+        g_pRenderTargetFlyout->DrawText(stStr, static_cast<UINT32>(wcslen(stStr)), g_pFmtFlyoutStatus, stRc, stBrush);
+    }
+
+    // 3. Three columns: Left, Right, Case
+    const float colW = 106.0f;
+    const float colGap = 10.0f;
+    const float startX = (width - (colW * 3.0f + colGap * 2.0f)) / 2.0f;
+    const float colY = 66.0f;
+    const float imgBoxH = 68.0f;
+
+    auto DrawBudCol = [&](float x, const wchar_t* label, ID2D1Bitmap* pBmp, int pct, bool charging) {
+        DrawAspectBitmapFlyout(pBmp, x, colY, colW, imgBoxH);
+
+        if (g_pFmtFlyoutLabel) {
+            D2D1_RECT_F lblRc = D2D1::RectF(x, colY + imgBoxH + 4.0f, x + colW, colY + imgBoxH + 20.0f);
+            g_pRenderTargetFlyout->DrawText(label, static_cast<UINT32>(wcslen(label)), g_pFmtFlyoutLabel, lblRc, g_pFlyoutMutedBrush);
+        }
+
+        wchar_t strPct[16];
+        if (pct >= 0) {
+            if (charging) swprintf_s(strPct, L"%d%%⚡", pct);
+            else swprintf_s(strPct, L"%d%%", pct);
+        } else {
+            swprintf_s(strPct, L"--%%");
+        }
+
+        if (g_pFmtFlyoutPct) {
+            D2D1_RECT_F pctRc = D2D1::RectF(x, colY + imgBoxH + 22.0f, x + colW, colY + imgBoxH + 46.0f);
+            g_pRenderTargetFlyout->DrawText(strPct, static_cast<UINT32>(wcslen(strPct)), g_pFmtFlyoutPct, pctRc, g_pFlyoutWhiteBrush);
+        }
+
+        const float barW = 60.0f;
+        const float barX = x + (colW - barW) / 2.0f;
+        const float barY = colY + imgBoxH + 48.0f;
+        g_pRenderTargetFlyout->FillRectangle(D2D1::RectF(barX, barY, barX + barW, barY + 2.0f), g_pFlyoutBarTrackBrush);
+        if (pct > 0) {
+            float fillW = (std::min)(barW, barW * static_cast<float>(pct) / 100.0f);
+            g_pRenderTargetFlyout->FillRectangle(D2D1::RectF(barX, barY, barX + fillW, barY + 2.0f), g_pFlyoutWhiteBrush);
+        }
+    };
+
+    DrawBudCol(startX, L"LEFT", g_pBmpFlyoutLeft, state.batteryLeft, state.chargingLeft);
+    DrawBudCol(startX + colW + colGap, L"RIGHT", g_pBmpFlyoutRight, state.batteryRight, state.chargingRight);
+    DrawBudCol(startX + (colW + colGap) * 2.0f, L"CASE", g_pBmpFlyoutCase, state.batteryCase, state.chargingCase);
+
+    // 4. Noise Control
+    FlyoutLayout l = GetFlyoutLayout(width);
+    const float ancHeaderY = l.ancBtn.top - 22.0f;
+    if (g_pFmtFlyoutLabel) {
+        D2D1_RECT_F ancLblRc = D2D1::RectF(0.0f, ancHeaderY, width, ancHeaderY + 16.0f);
+        g_pRenderTargetFlyout->DrawText(L"NOISE CONTROL", 13, g_pFmtFlyoutLabel, ancLblRc, g_pFlyoutMutedBrush);
+    }
+
+    auto DrawAncBtn = [&](int modeVal, const wchar_t* btnLabel, const D2D1_RECT_F& btnRc, int btnIdx) {
+        bool active = (state.ancMode == modeVal);
+        bool hovered = (g_flyoutHoveredBtn == btnIdx);
+        bool pressed = (g_flyoutPressedBtn == btnIdx);
+
+        if (hovered || pressed) {
+            D2D1_ROUNDED_RECT rHover = D2D1::RoundedRect(btnRc, 6.0f, 6.0f);
+            g_pRenderTargetFlyout->FillRoundedRectangle(rHover, pressed ? g_pFlyoutPressBrush : g_pFlyoutHoverBrush);
+        }
+
+        if (g_pFmtFlyoutBtn) {
+            D2D1_RECT_F txtRc = D2D1::RectF(btnRc.left, btnRc.top + 4.0f, btnRc.right, btnRc.top + 22.0f);
+            g_pRenderTargetFlyout->DrawText(btnLabel, static_cast<UINT32>(wcslen(btnLabel)), g_pFmtFlyoutBtn, txtRc,
+                                            (active || hovered) ? g_pFlyoutWhiteBrush : g_pFlyoutMutedBrush);
+        }
+
+        if (active) {
+            float dotX = (btnRc.left + btnRc.right) / 2.0f;
+            float dotY = btnRc.top + 26.0f;
+            g_pRenderTargetFlyout->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, dotY), 2.5f, 2.5f), g_pFlyoutRedBrush);
+        }
+    };
+
+    DrawAncBtn(1, L"ANC", l.ancBtn, 1);
+    DrawAncBtn(2, L"TRANSPARENT", l.transBtn, 2);
+    DrawAncBtn(3, L"OFF", l.offBtn, 3);
+
+    // 5. Footer: Reconnect & Sync
+    bool syncHovered = (g_flyoutHoveredBtn == 4);
+    bool syncPressed = (g_flyoutPressedBtn == 4);
+    if (syncHovered || syncPressed) {
+        D2D1_ROUNDED_RECT rSyncHover = D2D1::RoundedRect(l.syncBtn, 6.0f, 6.0f);
+        g_pRenderTargetFlyout->FillRoundedRectangle(rSyncHover, syncPressed ? g_pFlyoutPressBrush : g_pFlyoutHoverBrush);
+    }
+
+    if (g_pFmtFlyoutLabel) {
+        D2D1_RECT_F syncTxtRc = D2D1::RectF(l.syncBtn.left, l.syncBtn.top + 4.0f, l.syncBtn.right, l.syncBtn.bottom - 4.0f);
+        g_pRenderTargetFlyout->DrawText(L"RECONNECT & SYNC", 16, g_pFmtFlyoutLabel, syncTxtRc,
+                                        syncHovered ? g_pFlyoutWhiteBrush : g_pFlyoutMutedBrush);
+    }
+
+    HRESULT hrEnd = g_pRenderTargetFlyout->EndDraw();
+    if (hrEnd == D2DERR_RECREATE_TARGET) {
+        DiscardFlyoutResources();
+    }
+}
+
+static LRESULT CALLBACK FlyoutWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            ApplyAcrylicBlur(hWnd, 0xCC101014);
+            return 0;
+        }
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            BeginPaint(hWnd, &ps);
+            RenderFlyout(hWnd);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+
+        case WM_ACTIVATE: {
+            if (LOWORD(wParam) == WA_INACTIVE) {
+                g_flyoutHoveredBtn = 0;
+                g_flyoutPressedBtn = 0;
+                ShowWindow(hWnd, SW_HIDE);
+            }
+            return 0;
+        }
+
+        case WM_SETCURSOR: {
+            POINT pt;
+            GetCursorPos(&pt);
+            ScreenToClient(hWnd, &pt);
+            if (GetFlyoutButtonAtPoint(hWnd, pt.x, pt.y) > 0) {
+                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649))); // Hand cursor
+            } else {
+                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512))); // Arrow
+            }
+            return TRUE;
+        }
+
+        case WM_MOUSEMOVE: {
+            int hovered = GetFlyoutButtonAtPoint(hWnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            if (hovered != g_flyoutHoveredBtn) {
+                g_flyoutHoveredBtn = hovered;
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hWnd, 0 };
+                TrackMouseEvent(&tme);
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_MOUSELEAVE: {
+            if (g_flyoutHoveredBtn != 0) {
+                g_flyoutHoveredBtn = 0;
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_CAPTURECHANGED: {
+            if (g_flyoutPressedBtn != 0) {
+                g_flyoutPressedBtn = 0;
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONDOWN: {
+            int clicked = GetFlyoutButtonAtPoint(hWnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            if (clicked > 0) {
+                g_flyoutPressedBtn = clicked;
+                SetCapture(hWnd);
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            int pressed = g_flyoutPressedBtn;
+            g_flyoutPressedBtn = 0;
+            if (GetCapture() == hWnd) ReleaseCapture();
+            int released = GetFlyoutButtonAtPoint(hWnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+
+            if (released > 0 && released == pressed) {
+                if (released >= 1 && released <= 3) {
+                    {
+                        std::unique_lock<std::shared_mutex> lock(g_stateMutex);
+                        g_state.ancMode = released;
+                    }
+                    RequestAncChange(released);
+                } else if (released == 4) {
+                    ReloadAssets();
+                    RequestForceSync();
+                }
+            }
+            if (pressed != 0) {
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_SIZE: {
+            if (g_pRenderTargetFlyout) {
+                RECT rc = {};
+                GetClientRect(hWnd, &rc);
+                g_pRenderTargetFlyout->Resize(D2D1::SizeU(
+                    static_cast<UINT32>((std::max)(1L, rc.right - rc.left)),
+                    static_cast<UINT32>((std::max)(1L, rc.bottom - rc.top))));
+            }
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        }
+
+        case WM_DESTROY: {
+            DiscardFlyoutResources();
+            return 0;
+        }
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static void ToggleFlyout() {
+    if (!g_hFlyoutWnd || !IsWindow(g_hFlyoutWnd)) return;
+
+    if (IsWindowVisible(g_hFlyoutWnd)) {
+        g_flyoutHoveredBtn = 0;
+        g_flyoutPressedBtn = 0;
+        ShowWindow(g_hFlyoutWnd, SW_HIDE);
+        return;
+    }
+
+    // Refuse to open the flyout while offline if hideWhenDisconnected is enabled
+    {
+        ModSettings settings;
+        BudsBatteryState state;
+        {
+            std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
+            settings = g_settings;
+        }
+        {
+            std::shared_lock<std::shared_mutex> lock(g_stateMutex);
+            state = g_state;
+        }
+        if (!ShouldRunTaskbarTimer(settings, state)) return;
+    }
+
+    // Improvement (v1.3.0): Reuse cached bitmaps/targets on open instead of ReloadAssets()
+    RequestForceSync();
+
+    RECT rcPill = {};
+    if (g_hTaskbarPillWnd && IsWindow(g_hTaskbarPillWnd) && IsWindowVisible(g_hTaskbarPillWnd)) {
+        GetWindowRect(g_hTaskbarPillWnd, &rcPill);
+    } else {
+        HWND hTb = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (hTb) GetWindowRect(hTb, &rcPill);
+    }
+
+    float s = UiScale(g_hFlyoutWnd);
+    int gap = static_cast<int>(12 * s);
+    int margin = static_cast<int>(8 * s);
+    int flyoutW = static_cast<int>(380 * s);
+    int flyoutH = static_cast<int>(330 * s);
+    int flyoutX = rcPill.left;
+    int flyoutY = rcPill.top - flyoutH - gap;
+
+    HMONITOR mon = MonitorFromWindow(g_hTaskbarPillWnd ? g_hTaskbarPillWnd : g_hFlyoutWnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfoW(mon, &mi)) {
+        if (flyoutX < mi.rcWork.left + margin) flyoutX = mi.rcWork.left + margin;
+        if (flyoutX + flyoutW > mi.rcWork.right - margin) flyoutX = mi.rcWork.right - flyoutW - margin;
+        if (flyoutY < mi.rcWork.top + margin) flyoutY = rcPill.bottom + gap;
+    }
+
+    SetWindowPos(g_hFlyoutWnd, HWND_TOPMOST, flyoutX, flyoutY, flyoutW, flyoutH, SWP_SHOWWINDOW);
+    SetForegroundWindow(g_hFlyoutWnd);
+    InvalidateRect(g_hFlyoutWnd, nullptr, FALSE);
+}
+
+// --- Hidden Tray Window for Notification Dispatching ---
+static LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_uTaskbarRestartMsg != 0 && msg == g_uTaskbarRestartMsg) {
+        g_pillLastX = -9999;
+        if (g_hTaskbarPillWnd && IsWindow(g_hTaskbarPillWnd)) {
+            PositionTaskbarPill(g_hTaskbarPillWnd, true);
+        }
+        return 0;
+    }
+
+    switch (msg) {
+        case WM_APP_DATA_UPDATED: {
+            ModSettings settings;
+            BudsBatteryState state;
+            {
+                std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
+                settings = g_settings;
+            }
+            {
+                std::shared_lock<std::shared_mutex> lock(g_stateMutex);
+                state = g_state;
+            }
+
+            SyncTaskbarTimer(hWnd, settings, state);
+
+            if (g_hTaskbarPillWnd && IsWindow(g_hTaskbarPillWnd)) {
+                PositionTaskbarPill(g_hTaskbarPillWnd, true);
+            }
+            if (g_hFlyoutWnd && IsWindowVisible(g_hFlyoutWnd)) {
+                InvalidateRect(g_hFlyoutWnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_TIMER: {
+            if (wParam == IDT_UI_TICK_TIMER && g_hTaskbarPillWnd && IsWindow(g_hTaskbarPillWnd)) {
+                PositionTaskbarPill(g_hTaskbarPillWnd, false);
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+// --- Dedicated UI Thread Procedure ---
+static void UIThreadProc() {
+    g_uiThreadId = GetCurrentThreadId();
+    WriteDebugLog(L"UIThreadProc: started in thread %lu", g_uiThreadId);
+
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    // Note: AddFontResourceExW registers fonts for GDI; install Ndot 57 / NType 82 system-wide for DirectWrite.
+    std::wstring fontNdotPath = GetAssetPath(L"Fonts\\ndot_57.otf");
+    std::wstring fontNTypePath = GetAssetPath(L"Fonts\\ntype82_regular.otf");
+    int r1 = AddFontResourceExW(fontNdotPath.c_str(), FR_PRIVATE, nullptr);
+    int r2 = AddFontResourceExW(fontNTypePath.c_str(), FR_PRIVATE, nullptr);
+    WriteDebugLog(L"UIThreadProc: Loaded fonts ndot_57=%d, ntype82=%d", r1, r2);
+
+    HRESULT hrD2D = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_pD2DFactory);
+    HRESULT hrDW = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                       reinterpret_cast<IUnknown**>(&g_pDWriteFactory));
+    HRESULT hrWIC = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                     IID_PPV_ARGS(&g_pWICFactory));
+    WriteDebugLog(L"UIThreadProc: hrD2D=0x%08X, hrDW=0x%08X, hrWIC=0x%08X",
+                  static_cast<unsigned int>(hrD2D), static_cast<unsigned int>(hrDW), static_cast<unsigned int>(hrWIC));
+
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+
+    WNDCLASSEXW wcTray = {};
+    wcTray.cbSize = sizeof(wcTray);
+    wcTray.lpfnWndProc = TrayWndProc;
+    wcTray.hInstance = hInst;
+    wcTray.lpszClassName = L"CMFBudsTrayWndClass";
+    RegisterClassExW(&wcTray);
+
+    WNDCLASSEXW wcFlyout = {};
+    wcFlyout.cbSize = sizeof(wcFlyout);
+    wcFlyout.lpfnWndProc = FlyoutWndProc;
+    wcFlyout.hInstance = hInst;
+    wcFlyout.lpszClassName = L"CMFBudsFlyoutWndClass";
+    wcFlyout.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    RegisterClassExW(&wcFlyout);
+
+    WNDCLASSEXW wcPill = {};
+    wcPill.cbSize = sizeof(wcPill);
+    wcPill.lpfnWndProc = PillWndProc;
+    wcPill.hInstance = hInst;
+    wcPill.lpszClassName = L"CMFBudsTaskbarPillWndClass";
+    wcPill.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32649));
+    RegisterClassExW(&wcPill);
+
+    HWND hTray = CreateWindowExW(0, L"CMFBudsTrayWndClass", L"CMFBudsTray",
+                                 WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+    g_hTrayWnd.store(hTray, std::memory_order_release);
+
+    g_uTaskbarRestartMsg = RegisterWindowMessageW(L"TaskbarCreated");
+
+    g_hFlyoutWnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        L"CMFBudsFlyoutWndClass",
+        L"CMF Buds Controls",
+        WS_POPUP,
+        0, 0, 380, 330,
+        nullptr, nullptr, hInst, nullptr);
+
+    g_hTaskbarPillWnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        L"CMFBudsTaskbarPillWndClass",
+        L"CMF Buds Widget",
+        WS_POPUP,
+        0, 0, 190, 34,
+        nullptr, nullptr, hInst, nullptr);
+
+    WriteDebugLog(L"UIThreadProc: TrayWnd=%p, FlyoutWnd=%p, PillWnd=%p, err=%lu",
+                  hTray, g_hFlyoutWnd, g_hTaskbarPillWnd, GetLastError());
+
+    // Start hidden until live connection + data satisfy ShouldShowTaskbarPill()
+    {
+        ModSettings settings;
+        BudsBatteryState state;
+        {
+            std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
+            settings = g_settings;
+        }
+        {
+            std::shared_lock<std::shared_mutex> lock(g_stateMutex);
+            state = g_state;
+        }
+        SyncTaskbarTimer(hTray, settings, state);
+        PositionTaskbarPill(g_hTaskbarPillWnd, false);
+    }
+
+    if (g_uiReadyEvent) SetEvent(g_uiReadyEvent);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (hTray) {
+        if (g_tickTimerActive) {
+            KillTimer(hTray, IDT_UI_TICK_TIMER);
+            g_tickTimerActive = false;
+        }
+        DestroyWindow(hTray);
+        g_hTrayWnd.store(nullptr, std::memory_order_release);
+    }
+    if (g_hTaskbarPillWnd && IsWindow(g_hTaskbarPillWnd)) {
+        DestroyWindow(g_hTaskbarPillWnd);
+        g_hTaskbarPillWnd = nullptr;
+    }
+    if (g_hFlyoutWnd && IsWindow(g_hFlyoutWnd)) {
+        DestroyWindow(g_hFlyoutWnd);
+        g_hFlyoutWnd = nullptr;
+    }
+
+    UnregisterClassW(L"CMFBudsTaskbarPillWndClass", hInst);
+    UnregisterClassW(L"CMFBudsFlyoutWndClass", hInst);
+    UnregisterClassW(L"CMFBudsTrayWndClass", hInst);
+
+    DiscardDirect2DResources();
+    DiscardTextFormats();
+    SafeRelease(g_pWICFactory);
+    SafeRelease(g_pDWriteFactory);
+    SafeRelease(g_pD2DFactory);
+
+    RemoveFontResourceExW(fontNdotPath.c_str(), FR_PRIVATE, nullptr);
+    RemoveFontResourceExW(fontNTypePath.c_str(), FR_PRIVATE, nullptr);
+
+    CoUninitialize();
+}
+
+// --- Load Windhawk Mod Settings (returns true if BT settings changed) ---
+// Improvement (v1.3.0): Reads boolean settings cleanly via Wh_GetIntSetting and
+// trims whitespace from deviceMac.
+static bool LoadModSettings() {
+#ifndef WH_STANDALONE_RUNNER
+    ModSettings next;
+    int poll = Wh_GetIntSetting(L"pollIntervalSec");
+    next.pollIntervalSec = (poll >= 5 && poll <= 3600) ? poll : 30;
+
+    int leftOffset = Wh_GetIntSetting(L"pillLeftOffset");
+    next.pillLeftOffset = (leftOffset >= 0) ? leftOffset : 16;
+
+    next.pillYOffset = Wh_GetIntSetting(L"pillYOffset");
+
+    PCWSTR posVal = Wh_GetStringSetting(L"pillPosition");
+    next.pillPosition = (posVal && wcslen(posVal) > 0) ? posVal : L"left_auto";
+    Wh_FreeStringSetting(posVal);
+
+    PCWSTR macVal = Wh_GetStringSetting(L"deviceMac");
+    next.deviceMac = (macVal && wcslen(macVal) > 0) ? TrimWhitespace(macVal) : L"auto";
+    if (next.deviceMac.empty()) next.deviceMac = L"auto";
+    Wh_FreeStringSetting(macVal);
+
+    next.showTaskbarPill = (Wh_GetIntSetting(L"showTaskbarPill") != 0);
+    next.hideWhenDisconnected = (Wh_GetIntSetting(L"hideWhenDisconnected") != 0);
+    next.showCaseBattery = (Wh_GetIntSetting(L"showCaseBattery") != 0);
+    next.enableDebugLog = (Wh_GetIntSetting(L"enableDebugLog") != 0);
+
+    g_enableDebugLog.store(next.enableDebugLog, std::memory_order_relaxed);
+
+    bool btChanged = false;
+    {
+        std::unique_lock<std::shared_mutex> lock(g_settingsMutex);
+        btChanged = (_wcsicmp(g_settings.deviceMac.c_str(), next.deviceMac.c_str()) != 0 ||
+                     g_settings.pollIntervalSec != next.pollIntervalSec);
+        g_settings = std::move(next);
+    }
+    return btChanged;
+#else
+    return false;
+#endif
+}
+
+// --- Windhawk Lifecycle Callbacks ---
+BOOL Wh_ModInit() {
+    LoadModSettings();
+    WriteDebugLog(L"CMF Buds ModInit v1.3.0 starting");
+
+    g_uiReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+    g_uiThread = std::thread(UIThreadProc);
+    WaitForSingleObject(g_uiReadyEvent, 5000);
+
+    g_workerThread = std::thread(BluetoothWorkerProc);
+
+    WriteDebugLog(L"CMF Buds ModInit v1.3.0 completed");
+    return TRUE;
+}
+
+void Wh_ModUninit() {
+    WriteDebugLog(L"CMF Buds ModUninit v1.3.0 starting");
+
+    if (g_stopEvent) SetEvent(g_stopEvent);
+    if (g_workerThread.joinable()) g_workerThread.join();
+
+    if (g_stopEvent) { CloseHandle(g_stopEvent); g_stopEvent = nullptr; }
+    if (g_wakeEvent) { CloseHandle(g_wakeEvent); g_wakeEvent = nullptr; }
+
+    if (g_uiThreadId != 0) {
+        PostThreadMessageW(g_uiThreadId, WM_QUIT, 0, 0);
+    }
+    if (g_uiThread.joinable()) g_uiThread.join();
+
+    if (g_uiReadyEvent) { CloseHandle(g_uiReadyEvent); g_uiReadyEvent = nullptr; }
+
+    WriteDebugLog(L"CMF Buds ModUninit v1.3.0 completed cleanly");
+}
+
+void Wh_ModSettingsChanged() {
+    bool btChanged = LoadModSettings();
+    WriteDebugLog(L"CMF Buds ModSettingsChanged called (btChanged=%d)", static_cast<int>(btChanged));
+    PostDataUpdated();
+    if (btChanged) {
+        g_btSettingsVersion.fetch_add(1, std::memory_order_release);
+        if (g_wakeEvent) SetEvent(g_wakeEvent);
+    }
+}
