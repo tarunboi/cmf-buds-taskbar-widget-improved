@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              cmf-buds-taskbar-widget
 // @name            CMF Buds Pro 2 Taskbar Battery Widget
-// @description     Minimalist transparent taskbar battery widget and ANC controller for CMF Buds Pro 2 on Windows 11 (connected-only, optimized)
-// @version         1.3.0
+// @description     Minimalist transparent taskbar battery widget and ANC controller for CMF Buds Pro 2 on Windows 11 (connected-only, taskbar-synced, optimized)
+// @version         1.4.0
 // @author          tarunboi
 // @github          https://github.com/tarunboi
 // @include         explorer.exe
@@ -12,15 +12,20 @@
 
 // ==WindhawkModReadme==
 /*
-# CMF Buds Pro 2 Taskbar Battery Widget (v1.3.0)
+# CMF Buds Pro 2 Taskbar Battery Widget (v1.4.0)
 
 Optimized, strictly connected-only Windhawk mod for CMF Buds Pro 2 battery
 monitoring and ANC control on Windows 11/10.
 
-- **Author (v1.3.0 improvements):** Tarun Soni (`tarunboi`) — AI-assisted optimization
+- **Author (v1.3.0–v1.4.0 improvements):** Tarun Soni (`tarunboi`) — AI-assisted optimization
 - **Based on:** `D1verlin/windhawk-cmf-buds-pro-2` (MIT License)
 
-## Key v1.3.0 Improvements
+## Key Improvements
+- **Real-time taskbar auto-hide sync (v1.4.0):** Tracks `Shell_TrayWnd` with
+  `SetWinEventHook` (`EVENT_OBJECT_LOCATIONCHANGE`, `EVENT_OBJECT_SHOW`/`HIDE`)
+  plus a short 60 FPS burst timer only while sliding, so the widget rises,
+  slides down, and clips cleanly at the monitor edge in sync with the taskbar
+  (zero Direct2D redraws during slides, auto-closes flyout when hidden).
 - **Strictly connected-only visibility:** Centralized `ShouldShowTaskbarPill()`
   check enforcing `showTaskbarPill`, valid non-fullscreen taskbar, live BT
   connection, and valid battery data; clears stale state and hides both pill
@@ -384,13 +389,38 @@ static bool g_tickTimerActive = false;
 
 static const UINT WM_APP_DATA_UPDATED = WM_APP + 101;
 static const UINT_PTR IDT_UI_TICK_TIMER = 1001;
+static const UINT_PTR IDT_TASKBAR_SYNC_TIMER = 1002; // Short 60fps burst timer only during taskbar slide animations
 
-// Hover, Press & Geometry Cache
+// Taskbar auto-hide sync hooks & animation state (v1.4.0)
+static HWINEVENTHOOK g_hTaskbarLocHook = nullptr;
+static HWINEVENTHOOK g_hTaskbarVisHook = nullptr;
+static HWND g_hHookedTaskbar = nullptr;
+static bool g_animTimerActive = false;
+static RECT g_lastAnimTbRect = {};
+static int g_tbStableTicks = 0;
+static bool g_widgetsCacheValid = false;
+static int g_cachedWidgetsLeft = 0;
+static int g_cachedWidgetsRight = 0;
+static int g_cachedWidgetsTbLeft = 0;
+static int g_cachedWidgetsTbRight = 0;
+
+// Cached Pill Placement & Cropping (supports smooth clipping at monitor edges during slide)
+struct PillPlacement {
+    bool valid = false;
+    bool dibReady = false;
+    int fullW = 0;
+    int fullH = 0;
+    int visX = -9999;
+    int visY = -9999;
+    int srcX = 0;
+    int srcY = 0;
+    int visW = 0;
+    int visH = 0;
+};
+static PillPlacement g_pillPlace;
+
+// Hover & Press State
 static bool g_pillHovered = false;
-static int g_pillLastX = -9999;
-static int g_pillLastY = -9999;
-static int g_pillLastW = 0;
-static int g_pillLastH = 0;
 static int g_flyoutHoveredBtn = 0; // 1=ANC, 2=Transparency, 3=Off, 4=Sync
 static int g_flyoutPressedBtn = 0;
 
@@ -434,10 +464,15 @@ static int g_pillDIBW = 0;
 static int g_pillDIBH = 0;
 
 // Forward Declarations
-static void PositionTaskbarPill(HWND hWnd, bool forceRender);
-static bool RenderPill(HWND hWnd, const BudsBatteryState& state, bool showCase);
+static void PositionTaskbarPill(HWND hWnd, bool forceRender, bool refreshWidgets = false);
+static bool RenderPillBitmap(HWND hWnd, const BudsBatteryState& state, bool showCase, int fullW, int fullH);
+static bool PresentPillWindow(HWND hWnd, const PillPlacement& p);
 static bool RenderPillCurrent(HWND hWnd);
 static void HidePill(bool hideFlyout);
+static void UnhookTaskbarHooks();
+static void EnsureTaskbarHooks(HWND hTaskbar);
+static void StartTaskbarAnimBurstTimer();
+static void StopTaskbarAnimBurstTimer();
 static void ToggleFlyout();
 static void DiscardPillResources();
 static void DiscardFlyoutResources();
@@ -1278,16 +1313,101 @@ static bool ShouldShowTaskbarPill(const ModSettings& settings, const BudsBattery
     return !fs;
 }
 
-// Stops the 1s UI tick timer while offline/disabled for zero idle wakeups.
+static void StopTaskbarAnimBurstTimer() {
+    HWND hTray = g_hTrayWnd.load(std::memory_order_relaxed);
+    if (g_animTimerActive && hTray && IsWindow(hTray)) {
+        KillTimer(hTray, IDT_TASKBAR_SYNC_TIMER);
+    }
+    g_animTimerActive = false;
+    g_tbStableTicks = 0;
+}
+
+static void StartTaskbarAnimBurstTimer() {
+    HWND hTray = g_hTrayWnd.load(std::memory_order_relaxed);
+    if (!hTray || !IsWindow(hTray)) return;
+    g_tbStableTicks = 0;
+    if (!g_animTimerActive) {
+        SetTimer(hTray, IDT_TASKBAR_SYNC_TIMER, 16, nullptr);
+        g_animTimerActive = true;
+    }
+}
+
+static void UnhookTaskbarHooks() {
+    if (g_hTaskbarLocHook) {
+        UnhookWinEvent(g_hTaskbarLocHook);
+        g_hTaskbarLocHook = nullptr;
+    }
+    if (g_hTaskbarVisHook) {
+        UnhookWinEvent(g_hTaskbarVisHook);
+        g_hTaskbarVisHook = nullptr;
+    }
+    g_hHookedTaskbar = nullptr;
+    StopTaskbarAnimBurstTimer();
+}
+
+// Improvement (v1.4.0): Scoped WinEvent hooks on Shell_TrayWnd's thread fire instantly
+// when the taskbar slides up/down, shows, or hides — 0% CPU when the taskbar is idle.
+static void CALLBACK TaskbarWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
+                                         LONG idObject, LONG idChild, DWORD, DWORD) {
+    if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
+    if (!hwnd || hwnd != g_hHookedTaskbar) return;
+
+    if (event == EVENT_OBJECT_HIDE) {
+        HidePill(true);
+        StopTaskbarAnimBurstTimer();
+        return;
+    }
+
+    if (event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_OBJECT_SHOW) {
+        if (g_hTaskbarPillWnd && IsWindow(g_hTaskbarPillWnd)) {
+            PositionTaskbarPill(g_hTaskbarPillWnd, false, false);
+            StartTaskbarAnimBurstTimer();
+        }
+    }
+}
+
+static void EnsureTaskbarHooks(HWND hTaskbar) {
+    if (!hTaskbar || !IsWindow(hTaskbar)) {
+        UnhookTaskbarHooks();
+        return;
+    }
+    if (hTaskbar == g_hHookedTaskbar && g_hTaskbarLocHook && g_hTaskbarVisHook) {
+        return;
+    }
+
+    UnhookTaskbarHooks();
+
+    DWORD tbPid = 0;
+    DWORD tbTid = GetWindowThreadProcessId(hTaskbar, &tbPid);
+    if (tbPid == 0 || tbTid == 0) return;
+
+    const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNTHREAD;
+    g_hTaskbarLocHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+                                        nullptr, TaskbarWinEventProc, tbPid, tbTid, flags);
+    g_hTaskbarVisHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE,
+                                        nullptr, TaskbarWinEventProc, tbPid, tbTid, flags);
+    g_hHookedTaskbar = hTaskbar;
+    WriteDebugLog(L"EnsureTaskbarHooks: hooked Shell_TrayWnd=%p (pid=%lu tid=%lu) loc=%p vis=%p",
+                  hTaskbar, tbPid, tbTid, g_hTaskbarLocHook, g_hTaskbarVisHook);
+}
+
+// Stops the 1s UI tick timer and taskbar hooks while offline/disabled for zero idle wakeups.
 static void SyncTaskbarTimer(HWND hTray, const ModSettings& settings, const BudsBatteryState& state) {
     if (!hTray || !IsWindow(hTray)) return;
     bool needTimer = ShouldRunTaskbarTimer(settings, state);
-    if (needTimer && !g_tickTimerActive) {
-        SetTimer(hTray, IDT_UI_TICK_TIMER, 1000, nullptr);
-        g_tickTimerActive = true;
-    } else if (!needTimer && g_tickTimerActive) {
-        KillTimer(hTray, IDT_UI_TICK_TIMER);
-        g_tickTimerActive = false;
+    if (needTimer) {
+        if (!g_tickTimerActive) {
+            SetTimer(hTray, IDT_UI_TICK_TIMER, 1000, nullptr);
+            g_tickTimerActive = true;
+        }
+        HWND hTaskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+        EnsureTaskbarHooks(hTaskbar);
+    } else {
+        if (g_tickTimerActive) {
+            KillTimer(hTray, IDT_UI_TICK_TIMER);
+            g_tickTimerActive = false;
+        }
+        UnhookTaskbarHooks();
     }
 }
 
@@ -1296,16 +1416,27 @@ static void HidePill(bool hideFlyout) {
         ShowWindow(g_hTaskbarPillWnd, SW_HIDE);
     }
     g_pillHovered = false;
-    g_pillLastX = -9999;
-    g_pillLastY = -9999;
-    g_pillLastW = 0;
-    g_pillLastH = 0;
+    g_pillPlace.valid = false;
+    g_pillPlace.visX = -9999;
+    g_pillPlace.visY = -9999;
+    g_pillPlace.visW = 0;
+    g_pillPlace.visH = 0;
 
     if (hideFlyout && g_hFlyoutWnd && IsWindow(g_hFlyoutWnd) && IsWindowVisible(g_hFlyoutWnd)) {
         ShowWindow(g_hFlyoutWnd, SW_HIDE);
         g_flyoutHoveredBtn = 0;
         g_flyoutPressedBtn = 0;
     }
+}
+
+// Returns true when the auto-hide taskbar is slid off the edge (only <=6px sliver left).
+static bool IsTaskbarSlidOffEdge(const RECT& rcTb, const RECT& rcMon) {
+    const int tbW = rcTb.right - rcTb.left;
+    const int tbH = rcTb.bottom - rcTb.top;
+    if (tbW <= 0 || tbH <= 0) return true;
+    const int visW = (std::min)(rcTb.right, rcMon.right) - (std::max)(rcTb.left, rcMon.left);
+    const int visH = (std::min)(rcTb.bottom, rcMon.bottom) - (std::max)(rcTb.top, rcMon.top);
+    return (visW <= 6 || visH <= 6);
 }
 
 // Walk upward from hWnd; only re-assert HWND_TOPMOST if Shell_TrayWnd rose above it.
@@ -1331,9 +1462,17 @@ static float CalcPillWidthDip(const BudsBatteryState& state, bool showCase) {
     return w + 4.0f;
 }
 
-// --- Position and Place Pill Seamlessly on Taskbar ---
-static void PositionTaskbarPill(HWND hWnd, bool forceRender) {
+// --- Position and Sync Pill Seamlessly with Taskbar (Supports Auto-Hide Slide) ---
+static void PositionTaskbarPill(HWND hWnd, bool forceRender, bool refreshWidgets) {
     if (!hWnd || !IsWindow(hWnd)) return;
+
+    static bool s_inPositioning = false;
+    if (s_inPositioning) return;
+    s_inPositioning = true;
+    struct ReentrancyReset {
+        bool& flag;
+        ~ReentrancyReset() { flag = false; }
+    } resetGuard{ s_inPositioning };
 
     // Take consistent locked snapshots (fixes previous unlocked g_state.batteryCase read)
     ModSettings settings;
@@ -1354,9 +1493,26 @@ static void PositionTaskbarPill(HWND hWnd, bool forceRender) {
         return;
     }
 
+    // Keep WinEvent hooks bound to the active Shell_TrayWnd (handles Explorer restarts)
+    EnsureTaskbarHooks(hTaskbar);
+
     RECT rcTaskbar = {};
     if (!GetWindowRect(hTaskbar, &rcTaskbar)) {
-        HidePill(false);
+        HidePill(true);
+        return;
+    }
+
+    // Shell_TrayWnd always belongs to the primary monitor (avoids jumping to a lower monitor when hidden)
+    HMONITOR hPrimaryMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi = { sizeof(mi) };
+    if (!GetMonitorInfoW(hPrimaryMon, &mi)) {
+        HidePill(true);
+        return;
+    }
+
+    // Hide cleanly (including flyout) once the taskbar slides off-screen to its auto-hide sliver
+    if (IsTaskbarSlidOffEdge(rcTaskbar, mi.rcMonitor)) {
+        HidePill(true);
         return;
     }
 
@@ -1369,29 +1525,39 @@ static void PositionTaskbarPill(HWND hWnd, bool forceRender) {
 
     int x = rcTaskbar.left + settings.pillLeftOffset;
     if (settings.pillPosition == L"left_auto") {
-        // Fix (v1.3.0): Track widgetsRight in a dedicated struct instead of mutating rcTaskbar.right.
-        struct WidgetsSearchCtx {
-            int tbLeft;
-            int widgetsRight;
-        };
-        WidgetsSearchCtx ctx = { rcTaskbar.left, rcTaskbar.left };
-        EnumChildWindows(hTaskbar, [](HWND hChild, LPARAM lParam) -> BOOL {
-            if (!IsWindowVisible(hChild)) return TRUE;
-            auto* pCtx = reinterpret_cast<WidgetsSearchCtx*>(lParam);
-            RECT r = {};
-            if (GetWindowRect(hChild, &r)) {
-                int w = r.right - r.left;
-                if (r.left >= pCtx->tbLeft - 5 && r.left <= pCtx->tbLeft + 30 && w > 60 && w < 320) {
-                    if (r.right > pCtx->widgetsRight) {
-                        pCtx->widgetsRight = r.right;
+        // Cache Widgets bounds so 60fps slide frames skip EnumChildWindows
+        if (refreshWidgets || !g_widgetsCacheValid ||
+            g_cachedWidgetsTbLeft != rcTaskbar.left || g_cachedWidgetsTbRight != rcTaskbar.right) {
+            // Fix (v1.3.0): Track widgetsRight in a dedicated struct instead of mutating rcTaskbar.right.
+            struct WidgetsSearchCtx {
+                int tbLeft;
+                int widgetsRight;
+            };
+            WidgetsSearchCtx ctx = { rcTaskbar.left, rcTaskbar.left };
+            EnumChildWindows(hTaskbar, [](HWND hChild, LPARAM lParam) -> BOOL {
+                if (!IsWindowVisible(hChild)) return TRUE;
+                auto* pCtx = reinterpret_cast<WidgetsSearchCtx*>(lParam);
+                RECT r = {};
+                if (GetWindowRect(hChild, &r)) {
+                    int w = r.right - r.left;
+                    if (r.left >= pCtx->tbLeft - 5 && r.left <= pCtx->tbLeft + 30 && w > 60 && w < 320) {
+                        if (r.right > pCtx->widgetsRight) {
+                            pCtx->widgetsRight = r.right;
+                        }
                     }
                 }
-            }
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&ctx));
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&ctx));
 
-        if (ctx.widgetsRight > rcTaskbar.left + 50) {
-            x = ctx.widgetsRight + static_cast<int>(8 * s) + settings.pillLeftOffset;
+            g_cachedWidgetsLeft = rcTaskbar.left;
+            g_cachedWidgetsRight = ctx.widgetsRight;
+            g_cachedWidgetsTbLeft = rcTaskbar.left;
+            g_cachedWidgetsTbRight = rcTaskbar.right;
+            g_widgetsCacheValid = true;
+        }
+
+        if (g_cachedWidgetsRight > g_cachedWidgetsLeft + 50) {
+            x = g_cachedWidgetsRight + static_cast<int>(8 * s) + settings.pillLeftOffset;
         }
     } else if (settings.pillPosition == L"tray_left") {
         // Improvement (v1.3.0): Anchor dynamically to TrayNotifyWnd instead of a fixed 240px offset.
@@ -1410,30 +1576,71 @@ static void PositionTaskbarPill(HWND hWnd, bool forceRender) {
     if (x < rcTaskbar.left + 4) x = rcTaskbar.left + 4;
     if (x + pillW > rcTaskbar.right - 4) x = rcTaskbar.right - pillW - 4;
 
-    bool changed = (g_pillLastX != x || g_pillLastY != y || g_pillLastW != pillW || g_pillLastH != pillH);
-    bool isVisible = IsWindowVisible(hWnd) != FALSE;
+    // Clip smoothly against primary monitor bounds so the pill tucks under the edge without bleeding to another display
+    int visLeft = (std::max)(x, static_cast<int>(mi.rcMonitor.left));
+    int visTop = (std::max)(y, static_cast<int>(mi.rcMonitor.top));
+    int visRight = (std::min)(x + pillW, static_cast<int>(mi.rcMonitor.right));
+    int visBottom = (std::min)(y + pillH, static_cast<int>(mi.rcMonitor.bottom));
 
-    if (changed || !isVisible) {
-        g_pillLastX = x;
-        g_pillLastY = y;
-        g_pillLastW = pillW;
-        g_pillLastH = pillH;
-        WriteDebugLog(L"PositionTaskbarPill: Showing at (%d, %d, %d, %d), connected=%d, hasData=%d",
-                      x, y, pillW, pillH, static_cast<int>(state.connected), static_cast<int>(state.hasData));
-        // Move/resize first while hidden, render exact dimensions, then reveal (prevents 1-frame flash)
-        SetWindowPos(hWnd, HWND_TOPMOST, x, y, pillW, pillH, SWP_NOACTIVATE);
-        RenderPill(hWnd, state, settings.showCaseBattery);
+    int visW = visRight - visLeft;
+    int visH = visBottom - visTop;
+    if (visW <= 1 || visH <= 1) {
+        HidePill(true);
+        return;
+    }
+
+    // Also dismiss the flyout once the taskbar drops more than halfway down
+    if (visH < pillH / 2 && g_hFlyoutWnd && IsWindow(g_hFlyoutWnd) && IsWindowVisible(g_hFlyoutWnd)) {
+        ShowWindow(g_hFlyoutWnd, SW_HIDE);
+        g_flyoutHoveredBtn = 0;
+        g_flyoutPressedBtn = 0;
+    }
+
+    int srcX = visLeft - x;
+    int srcY = visTop - y;
+
+    const bool needRender = forceRender || !g_pillPlace.dibReady ||
+                            g_pillPlace.fullW != pillW || g_pillPlace.fullH != pillH;
+    const bool geomChanged = !g_pillPlace.valid ||
+                             g_pillPlace.visX != visLeft || g_pillPlace.visY != visTop ||
+                             g_pillPlace.srcX != srcX || g_pillPlace.srcY != srcY ||
+                             g_pillPlace.visW != visW || g_pillPlace.visH != visH;
+    const bool isVisible = IsWindowVisible(hWnd) != FALSE;
+
+    PillPlacement next;
+    next.valid = true;
+    next.dibReady = g_pillPlace.dibReady;
+    next.fullW = pillW;
+    next.fullH = pillH;
+    next.visX = visLeft;
+    next.visY = visTop;
+    next.srcX = srcX;
+    next.srcY = srcY;
+    next.visW = visW;
+    next.visH = visH;
+
+    if (needRender) {
+        if (!RenderPillBitmap(hWnd, state, settings.showCaseBattery, pillW, pillH)) {
+            return;
+        }
+        next.dibReady = true;
+    }
+
+    if (needRender || geomChanged || !isVisible) {
+        g_pillPlace = next;
+        // One atomic UpdateLayeredWindow moves, crops, and updates the layered surface (zero flicker / zero D2D redraw on slide)
+        PresentPillWindow(hWnd, g_pillPlace);
         if (!isVisible) {
-            ShowWindow(hWnd, SW_SHOWNOACTIVATE);
+            WriteDebugLog(L"PositionTaskbarPill: Showing at (%d, %d, %d, %d) src=(%d,%d)",
+                          visLeft, visTop, visW, visH, srcX, srcY);
+            SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+            return;
         }
-    } else {
-        if (forceRender) {
-            RenderPill(hWnd, state, settings.showCaseBattery);
-        }
-        bool notTopmost = (GetWindowLongPtrW(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
-        if (notTopmost || IsTaskbarAboveWindow(hWnd, hTaskbar)) {
-            SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
+    }
+
+    bool notTopmost = (GetWindowLongPtrW(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
+    if (notTopmost || IsTaskbarAboveWindow(hWnd, hTaskbar)) {
+        SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 
@@ -1520,6 +1727,7 @@ static void DiscardPillResources() {
     }
     g_pillDIBW = 0;
     g_pillDIBH = 0;
+    g_pillPlace.dibReady = false;
 }
 
 static void DiscardDirect2DResources() {
@@ -1615,17 +1823,14 @@ static HRESULT CreatePillResources() {
     return S_OK;
 }
 
-// --- Render Taskbar Pill: Pure Transparent Floating Design ---
-static bool RenderPill(HWND hWnd, const BudsBatteryState& state, bool showCase) {
+// --- Render Taskbar Pill Bitmap (Full Uncropped Size) ---
+// Improvement (v1.4.0): Separating rendering from presentation lets the taskbar
+// slide animation reposition/crop at 60 FPS with zero Direct2D redraws.
+static bool RenderPillBitmap(HWND hWnd, const BudsBatteryState& state, bool showCase, int width, int height) {
     if (!hWnd || !IsWindow(hWnd)) return false;
+    if (width <= 0 || height <= 0) return false;
     if (FAILED(CreatePillResources())) return false;
     if (!g_pDCRenderTargetPill || !g_pPillWhiteBrush || !g_pPillHoverBrush) return false;
-
-    RECT rc = {};
-    if (!GetWindowRect(hWnd, &rc)) return false;
-    int width = rc.right - rc.left;
-    int height = rc.bottom - rc.top;
-    if (width <= 0 || height <= 0) return false;
 
     if (!g_hPillMemDC) {
         g_hPillMemDC = CreateCompatibleDC(nullptr);
@@ -1737,24 +1942,33 @@ static bool RenderPill(HWND hWnd, const BudsBatteryState& state, bool showCase) 
             g_pPillBits[i] = 0x01000000u;
         }
     }
+    return true;
+}
+
+static bool PresentPillWindow(HWND hWnd, const PillPlacement& p) {
+    if (!hWnd || !IsWindow(hWnd) || !g_hPillMemDC || !g_hPillDIB) return false;
+    if (p.visW <= 0 || p.visH <= 0) return false;
 
     HDC hdcScreen = GetDC(nullptr);
     if (!hdcScreen) return false;
-    POINT ptDst = { rc.left, rc.top };
-    POINT ptSrc = { 0, 0 };
-    SIZE sz = { width, height };
+    POINT ptDst = { p.visX, p.visY };
+    POINT ptSrc = { p.srcX, p.srcY };
+    SIZE sz = { p.visW, p.visH };
     BLENDFUNCTION blend = {};
     blend.BlendOp = AC_SRC_OVER;
     blend.BlendFlags = 0;
     blend.SourceConstantAlpha = 255;
     blend.AlphaFormat = AC_SRC_ALPHA;
 
-    UpdateLayeredWindow(hWnd, hdcScreen, &ptDst, &sz, g_hPillMemDC, &ptSrc, 0, &blend, ULW_ALPHA);
+    BOOL ok = UpdateLayeredWindow(hWnd, hdcScreen, &ptDst, &sz, g_hPillMemDC, &ptSrc, 0, &blend, ULW_ALPHA);
     ReleaseDC(nullptr, hdcScreen);
-    return true;
+    return ok != FALSE;
 }
 
 static bool RenderPillCurrent(HWND hWnd) {
+    if (!g_pillPlace.valid || g_pillPlace.fullW <= 0 || g_pillPlace.fullH <= 0) {
+        return false;
+    }
     BudsBatteryState state;
     bool showCase = true;
     {
@@ -1765,7 +1979,11 @@ static bool RenderPillCurrent(HWND hWnd) {
         std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
         showCase = g_settings.showCaseBattery;
     }
-    return RenderPill(hWnd, state, showCase);
+    if (!RenderPillBitmap(hWnd, state, showCase, g_pillPlace.fullW, g_pillPlace.fullH)) {
+        return false;
+    }
+    g_pillPlace.dibReady = true;
+    return PresentPillWindow(hWnd, g_pillPlace);
 }
 
 // --- Taskbar Pill Window Procedure ---
@@ -2224,9 +2442,11 @@ static void ToggleFlyout() {
 // --- Hidden Tray Window for Notification Dispatching ---
 static LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (g_uTaskbarRestartMsg != 0 && msg == g_uTaskbarRestartMsg) {
-        g_pillLastX = -9999;
+        g_widgetsCacheValid = false;
+        g_pillPlace.valid = false;
+        UnhookTaskbarHooks();
         if (g_hTaskbarPillWnd && IsWindow(g_hTaskbarPillWnd)) {
-            PositionTaskbarPill(g_hTaskbarPillWnd, true);
+            PositionTaskbarPill(g_hTaskbarPillWnd, true, true);
         }
         return 0;
     }
@@ -2247,7 +2467,7 @@ static LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             SyncTaskbarTimer(hWnd, settings, state);
 
             if (g_hTaskbarPillWnd && IsWindow(g_hTaskbarPillWnd)) {
-                PositionTaskbarPill(g_hTaskbarPillWnd, true);
+                PositionTaskbarPill(g_hTaskbarPillWnd, true, true);
             }
             if (g_hFlyoutWnd && IsWindowVisible(g_hFlyoutWnd)) {
                 InvalidateRect(g_hFlyoutWnd, nullptr, FALSE);
@@ -2257,7 +2477,22 @@ static LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 
         case WM_TIMER: {
             if (wParam == IDT_UI_TICK_TIMER && g_hTaskbarPillWnd && IsWindow(g_hTaskbarPillWnd)) {
-                PositionTaskbarPill(g_hTaskbarPillWnd, false);
+                PositionTaskbarPill(g_hTaskbarPillWnd, false, true);
+            } else if (wParam == IDT_TASKBAR_SYNC_TIMER && g_hTaskbarPillWnd && IsWindow(g_hTaskbarPillWnd)) {
+                // Burst 60 FPS sync while the taskbar is sliding; auto-stops ~250ms after settling
+                PositionTaskbarPill(g_hTaskbarPillWnd, false, false);
+                HWND hTb = FindWindowW(L"Shell_TrayWnd", nullptr);
+                RECT rcTb = {};
+                if (!hTb || !GetWindowRect(hTb, &rcTb)) {
+                    StopTaskbarAnimBurstTimer();
+                } else if (EqualRect(&rcTb, &g_lastAnimTbRect)) {
+                    if (++g_tbStableTicks >= 16) {
+                        StopTaskbarAnimBurstTimer();
+                    }
+                } else {
+                    g_lastAnimTbRect = rcTb;
+                    g_tbStableTicks = 0;
+                }
             }
             return 0;
         }
@@ -2350,7 +2585,7 @@ static void UIThreadProc() {
             state = g_state;
         }
         SyncTaskbarTimer(hTray, settings, state);
-        PositionTaskbarPill(g_hTaskbarPillWnd, false);
+        PositionTaskbarPill(g_hTaskbarPillWnd, false, true);
     }
 
     if (g_uiReadyEvent) SetEvent(g_uiReadyEvent);
@@ -2361,6 +2596,7 @@ static void UIThreadProc() {
         DispatchMessageW(&msg);
     }
 
+    UnhookTaskbarHooks();
     if (hTray) {
         if (g_tickTimerActive) {
             KillTimer(hTray, IDT_UI_TICK_TIMER);
@@ -2440,7 +2676,7 @@ static bool LoadModSettings() {
 // --- Windhawk Lifecycle Callbacks ---
 BOOL Wh_ModInit() {
     LoadModSettings();
-    WriteDebugLog(L"CMF Buds ModInit v1.3.0 starting");
+    WriteDebugLog(L"CMF Buds ModInit v1.4.0 starting");
 
     g_uiReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -2451,12 +2687,12 @@ BOOL Wh_ModInit() {
 
     g_workerThread = std::thread(BluetoothWorkerProc);
 
-    WriteDebugLog(L"CMF Buds ModInit v1.3.0 completed");
+    WriteDebugLog(L"CMF Buds ModInit v1.4.0 completed");
     return TRUE;
 }
 
 void Wh_ModUninit() {
-    WriteDebugLog(L"CMF Buds ModUninit v1.3.0 starting");
+    WriteDebugLog(L"CMF Buds ModUninit v1.4.0 starting");
 
     if (g_stopEvent) SetEvent(g_stopEvent);
     if (g_workerThread.joinable()) g_workerThread.join();
@@ -2471,7 +2707,7 @@ void Wh_ModUninit() {
 
     if (g_uiReadyEvent) { CloseHandle(g_uiReadyEvent); g_uiReadyEvent = nullptr; }
 
-    WriteDebugLog(L"CMF Buds ModUninit v1.3.0 completed cleanly");
+    WriteDebugLog(L"CMF Buds ModUninit v1.4.0 completed cleanly");
 }
 
 void Wh_ModSettingsChanged() {
