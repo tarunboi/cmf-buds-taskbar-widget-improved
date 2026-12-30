@@ -4,14 +4,20 @@ An optimized, strictly connected-only [Windhawk](https://windhawk.net/) mod that
 
 - **Author (this improved version):** Tarun Soni ([@tarunboi](https://github.com/tarunboi)) — *AI-assisted optimization*
 - **Based on:** [D1verlin/windhawk-cmf-buds-pro-2](https://github.com/D1verlin/windhawk-cmf-buds-pro-2) (original mod ID `cmf-buds-taskbar-widget`, MIT License)
-- **Version:** `1.4.1`
+- **Version:** `1.4.3`
 - **Target Process:** `explorer.exe` (`x86-64`)
 
-> **License Note:** This repository preserves the original MIT License notice verbatim and adds a separate copyright line for the v1.3.0–v1.4.1 modifications. Official Nothing OS fonts (`Ndot 57`, `NType 82`) and product renders belong to **Nothing Technology Limited / CMF** and are not bundled here.
+> **License Note:** This repository preserves the original MIT License notice verbatim and adds a separate copyright line for the v1.3.0–v1.4.3 modifications. Official Nothing OS fonts (`Ndot 57`, `NType 82`) and product renders belong to **Nothing Technology Limited / CMF** and are not bundled here.
 
 ---
 
 ## Improvement Notes
+
+### `v1.4.3` — Persistent Case Battery & Last-Updated Timestamps
+- **Preserves last-known case battery**: Saves the last valid `0..100%` case battery reading and its 64-bit timestamp using Windhawk storage (`Wh_SetIntValue` / `Wh_SetStringValue`), so the percentage stays available even after closing the case lid or reconnecting.
+- **Startup case retry**: Schedules one non-blocking follow-up `0xC007` query `1.5s` after connecting if the initial frame omitted `0x04` while the case MCU was waking up.
+- **Shown in both pill and flyout**: Displays the live case battery when available or the last-known reading (slightly dimmed) in both the taskbar pill and the flyout's `CASE` column.
+- **Timestamp display**: Adds `LIVE · HH:MM` / `LAST · HH:MM` under the `CASE` column and a full-width `UPDATED HH:MM (JUST NOW / Nm AGO)` line in the flyout (refreshed once per minute while open; flyout height bumped to `348` DIP for clean spacing).
 
 ### `v1.4.1` — Translucent Dark Pill Background & 1s Flyout Leave Delay
 - **Readable black pill background**: Draws a rounded dark pill (`#000000`, default **`75%` opacity** via new `pillBgOpacity` setting) with a subtle 1 px inner border so earbud icons and percentages stay readable even over bright windows or text behind the taskbar.
