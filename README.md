@@ -2,7 +2,7 @@
 
 An optimized, strictly connected-only [Windhawk](https://windhawk.net/) mod that displays battery levels and ANC controls for **CMF Buds Pro 2** directly on the Windows 11/10 taskbar with a minimalist Nothing OS aesthetic.
 
-- **Author (this improved version):** Tarun Soni ([@tarunboi](https://github.com/tarunboi)) — *AI-assisted optimization*
+- **Author (this improved version):** Tarun Soni ([@tarunboi](https://github.com/tarunboi)) 
 - **Based on:** [D1verlin/windhawk-cmf-buds-pro-2](https://github.com/D1verlin/windhawk-cmf-buds-pro-2) (original mod ID `cmf-buds-taskbar-widget`, MIT License)
 - **Version:** `1.4.3`
 - **Target Process:** `explorer.exe` (`x86-64`)
