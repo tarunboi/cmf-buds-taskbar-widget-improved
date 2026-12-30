@@ -4,14 +4,23 @@ An optimized, strictly connected-only [Windhawk](https://windhawk.net/) mod that
 
 - **Author (this improved version):** Tarun Soni ([@tarunboi](https://github.com/tarunboi)) — *AI-assisted optimization*
 - **Based on:** [D1verlin/windhawk-cmf-buds-pro-2](https://github.com/D1verlin/windhawk-cmf-buds-pro-2) (original mod ID `cmf-buds-taskbar-widget`, MIT License)
-- **Version:** `1.3.0`
+- **Version:** `1.4.0`
 - **Target Process:** `explorer.exe` (`x86-64`)
 
-> **License Note:** This repository preserves the original MIT License notice verbatim and adds a separate copyright line for the v1.3.0 modifications. Official Nothing OS fonts (`Ndot 57`, `NType 82`) and product renders belong to **Nothing Technology Limited / CMF** and are not bundled here.
+> **License Note:** This repository preserves the original MIT License notice verbatim and adds a separate copyright line for the v1.3.0–v1.4.0 modifications. Official Nothing OS fonts (`Ndot 57`, `NType 82`) and product renders belong to **Nothing Technology Limited / CMF** and are not bundled here.
 
 ---
 
-## Improvement Notes (`v1.2.0` -> `v1.3.0`)
+## Improvement Notes
+
+### `v1.4.0` — Real-Time Taskbar Auto-Hide Sync
+- **Instant taskbar tracking (`SetWinEventHook`)**: Hooks `EVENT_OBJECT_LOCATIONCHANGE`, `EVENT_OBJECT_SHOW`, and `EVENT_OBJECT_HIDE` strictly on `Shell_TrayWnd`'s thread (0% CPU when the taskbar is stationary; automatically unhooked while disconnected or disabled).
+- **Smooth 60 FPS slide sync**: Arms a temporary 16 ms burst timer (`IDT_TASKBAR_SYNC_TIMER`) only while the taskbar is moving and automatically stops it ~250 ms after the taskbar settles.
+- **Zero-redraw edge clipping**: Separates bitmap rendering (`RenderPillBitmap`) from presentation (`PresentPillWindow`), cropping via `UpdateLayeredWindow` (`ptSrc`/`sz`) against the primary monitor bounds so the widget smoothly rises and tucks under the screen edge with the taskbar without bleeding onto secondary monitors or re-running Direct2D on slide frames.
+- **Auto-hide sliver & flyout sync**: Detects when the taskbar is slid off-edge (`<= 6px` visible sliver), hides both the pill and flyout cleanly, and closes the flyout if the taskbar drops below half height.
+- **Cached Widgets bounds**: Skips `EnumChildWindows` on 60 FPS slide frames and only refreshes when the taskbar's horizontal bounds change or on the 1s tick.
+
+### `v1.3.0` — Connected-Only Visibility & Performance Overhaul
 
 ### 1. Strictly Visible Only When Connected
 - **Centralized visibility rules (`ShouldRunTaskbarTimer` / `ShouldShowTaskbarPill`)**: Enforces `showTaskbarPill`, a valid non-fullscreen taskbar, active Bluetooth connection, and real battery data (`hasData`). Previously, `showTaskbarPill` was loaded but never checked, and boolean settings were read with `Wh_GetStringSetting`.
