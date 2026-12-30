@@ -4,14 +4,19 @@ An optimized, strictly connected-only [Windhawk](https://windhawk.net/) mod that
 
 - **Author (this improved version):** Tarun Soni ([@tarunboi](https://github.com/tarunboi)) — *AI-assisted optimization*
 - **Based on:** [D1verlin/windhawk-cmf-buds-pro-2](https://github.com/D1verlin/windhawk-cmf-buds-pro-2) (original mod ID `cmf-buds-taskbar-widget`, MIT License)
-- **Version:** `1.4.0`
+- **Version:** `1.4.1`
 - **Target Process:** `explorer.exe` (`x86-64`)
 
-> **License Note:** This repository preserves the original MIT License notice verbatim and adds a separate copyright line for the v1.3.0–v1.4.0 modifications. Official Nothing OS fonts (`Ndot 57`, `NType 82`) and product renders belong to **Nothing Technology Limited / CMF** and are not bundled here.
+> **License Note:** This repository preserves the original MIT License notice verbatim and adds a separate copyright line for the v1.3.0–v1.4.1 modifications. Official Nothing OS fonts (`Ndot 57`, `NType 82`) and product renders belong to **Nothing Technology Limited / CMF** and are not bundled here.
 
 ---
 
 ## Improvement Notes
+
+### `v1.4.1` — Translucent Dark Pill Background & 1s Flyout Leave Delay
+- **Readable black pill background**: Draws a rounded dark pill (`#000000`, default **`75%` opacity** via new `pillBgOpacity` setting) with a subtle 1 px inner border so earbud icons and percentages stay readable even over bright windows or text behind the taskbar.
+- **Independent flyout lifecycle**: Auto-hiding/sliding the taskbar now hides only the pill (`HidePill(false)`) and no longer dismisses the open controls flyout.
+- **1-second cursor-leave close delay**: Tracks cursor position with `IDT_FLYOUT_HOVER_TIMER` (100 ms, active only while the flyout is open) so the flyout stays open while your cursor is over it or the pill and closes **1 second** after the cursor leaves both.
 
 ### `v1.4.0` — Real-Time Taskbar Auto-Hide Sync
 - **Instant taskbar tracking (`SetWinEventHook`)**: Hooks `EVENT_OBJECT_LOCATIONCHANGE`, `EVENT_OBJECT_SHOW`, and `EVENT_OBJECT_HIDE` strictly on `Shell_TrayWnd`'s thread (0% CPU when the taskbar is stationary; automatically unhooked while disconnected or disabled).
@@ -73,6 +78,7 @@ Settings labels in the `.wh.cpp` header are kept in Russian to match the origina
 | `pillYOffset` | `0` | Vertical fine-tuning offset in pixels (`-` up, `+` down). |
 | `hideWhenDisconnected` | `true` | Show the widget only when earbuds are connected and reporting data; hides pill and flyout on disconnect. |
 | `showCaseBattery` | `true` | Show charging case battery when reported by the earbuds. |
+| `pillBgOpacity` | `75` | Black pill background opacity in percent (`0` = transparent, `75` = default, `100` = solid black). |
 | `deviceMac` | `auto` | `auto` to detect paired CMF/Nothing buds from the registry, or an explicit MAC address. |
 | `pollIntervalSec` | `30` | Background battery/ANC poll interval in seconds (clamped to `5..3600`). |
 | `enableDebugLog` | `false` | Write diagnostic logs to `%TEMP%\cmf-buds-widget.log` (capped at 512 KB). |
