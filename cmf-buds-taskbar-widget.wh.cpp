@@ -2,7 +2,7 @@
 // @id              cmf-buds-taskbar-widget
 // @name            CMF Buds Pro 2 Taskbar Battery Widget
 // @description     Minimalist transparent taskbar battery widget and ANC controller for CMF Buds Pro 2 on Windows 11 (connected-only, taskbar-synced, optimized)
-// @version         1.4.1
+// @version         1.4.3
 // @author          tarunboi
 // @github          https://github.com/tarunboi
 // @include         explorer.exe
@@ -12,15 +12,21 @@
 
 // ==WindhawkModReadme==
 /*
-# CMF Buds Pro 2 Taskbar Battery Widget (v1.4.1)
+# CMF Buds Pro 2 Taskbar Battery Widget (v1.4.3)
 
 Optimized, strictly connected-only Windhawk mod for CMF Buds Pro 2 battery
 monitoring and ANC control on Windows 11/10.
 
-- **Author (v1.3.0–v1.4.1 improvements):** Tarun Soni (`tarunboi`) — AI-assisted optimization
+- **Author (v1.3.0–v1.4.3 improvements):** Tarun Soni (`tarunboi`) — AI-assisted optimization
 - **Based on:** `D1verlin/windhawk-cmf-buds-pro-2` (MIT License)
 
 ## Key Improvements
+- **Persistent last-known case battery & timestamps (v1.4.3):** Saves the latest
+  valid case battery percentage and timestamp via Windhawk mod storage
+  (`Wh_SetIntValue` / `Wh_SetStringValue`), retries once shortly after connect
+  if the first frame omits the case, displays the last-known case percentage in
+  both the taskbar pill and flyout (dimmed when cached), and shows when the
+  battery and case values were last updated.
 - **Readable translucent pill background (v1.4.1):** Rounded black pill
   background (default `75%` opacity via `pillBgOpacity`, subtle hairline border)
   so icons and percentages stay legible over bright text/windows behind the taskbar.
@@ -346,7 +352,10 @@ struct BudsBatteryState {
     bool hasData = false;
     int batteryLeft = -1;
     int batteryRight = -1;
-    int batteryCase = -1;
+    int batteryCase = -1;            // Live case battery (-1 when case lid is closed / asleep)
+    int lastKnownCaseBattery = -1;   // Persisted last valid case battery (shown when case is asleep)
+    bool caseIsLive = false;         // True when batteryCase came from a live frame
+    time_t lastKnownCaseUpdated = 0; // Wall-clock timestamp of lastKnownCaseBattery
     bool chargingLeft = false;
     bool chargingRight = false;
     bool chargingCase = false;
@@ -356,19 +365,85 @@ struct BudsBatteryState {
     time_t lastUpdated = 0;
 };
 
-// Improvement (v1.3.0): Always wipe stale battery/charging/ANC state on disconnect
-// so old values never remain visible or flash briefly on reconnect.
+// Improvement (v1.3.0 / v1.4.3): Wipe live battery/charging/ANC state on disconnect,
+// while preserving lastKnownCaseBattery and its timestamp so the closed case reading remains visible.
 static void ResetConnectionStateLocked(BudsBatteryState& st) {
     st.connected = false;
     st.hasData = false;
     st.batteryLeft = -1;
     st.batteryRight = -1;
     st.batteryCase = -1;
+    st.caseIsLive = false;
     st.chargingLeft = false;
     st.chargingRight = false;
     st.chargingCase = false;
     st.ancMode = 3;
     st.lastUpdated = 0;
+}
+
+static void SaveLastKnownCaseBattery(int pct, time_t updatedAt) {
+#ifndef WH_STANDALONE_RUNNER
+    if (pct < 0 || pct > 100 || updatedAt <= 0) return;
+    Wh_SetIntValue(L"lastCaseBattery", pct);
+    std::wstring ts = std::to_wstring(static_cast<unsigned long long>(updatedAt));
+    Wh_SetStringValue(L"lastCaseUpdated", ts.c_str());
+#else
+    (void)pct;
+    (void)updatedAt;
+#endif
+}
+
+static void LoadLastKnownCaseBattery() {
+#ifndef WH_STANDALONE_RUNNER
+    int pct = Wh_GetIntValue(L"lastCaseBattery", -1);
+    if (pct >= 0 && pct <= 100) {
+        wchar_t tsBuf[32] = {};
+        time_t ts = 0;
+        if (Wh_GetStringValue(L"lastCaseUpdated", tsBuf, ARRAYSIZE(tsBuf)) > 0) {
+            ts = static_cast<time_t>(_wcstoui64(tsBuf, nullptr, 10));
+        }
+        std::unique_lock<std::shared_mutex> lock(g_stateMutex);
+        g_state.lastKnownCaseBattery = pct;
+        g_state.lastKnownCaseUpdated = ts;
+        WriteDebugLog(L"Loaded cached case battery: %d%% (ts=%llu)",
+                      pct, static_cast<unsigned long long>(ts));
+    }
+#endif
+}
+
+static int GetEffectiveCaseBattery(const BudsBatteryState& st, bool* outIsLive = nullptr) {
+    bool live = (st.caseIsLive && st.batteryCase >= 0);
+    if (outIsLive) *outIsLive = live;
+    return live ? st.batteryCase : st.lastKnownCaseBattery;
+}
+
+static std::wstring FormatTimeHHMM(time_t t) {
+    if (t <= 0) return L"--:--";
+    struct tm tmInfo = {};
+    if (localtime_s(&tmInfo, &t) != 0) return L"--:--";
+    wchar_t buf[16] = {};
+    wcsftime(buf, ARRAYSIZE(buf), L"%H:%M", &tmInfo);
+    return buf;
+}
+
+static std::wstring FormatRelativeAge(time_t t, time_t now) {
+    if (t <= 0) return L"";
+    long long diff = static_cast<long long>(now) - static_cast<long long>(t);
+    if (diff < 0) diff = 0;
+    if (diff < 60) return L"JUST NOW";
+    if (diff < 3600) {
+        wchar_t buf[24];
+        swprintf_s(buf, L"%lldm AGO", diff / 60);
+        return buf;
+    }
+    if (diff < 86400) {
+        wchar_t buf[24];
+        swprintf_s(buf, L"%lldh AGO", diff / 3600);
+        return buf;
+    }
+    wchar_t buf[24];
+    swprintf_s(buf, L"%lldd AGO", diff / 86400);
+    return buf;
 }
 
 // --- Global State ---
@@ -419,6 +494,7 @@ static int g_cachedWidgetsTbRight = 0;
 // Flyout cursor-leave close state (v1.4.1)
 static bool g_flyoutHoverTimerActive = false;
 static ULONGLONG g_flyoutCursorLeftAt = 0;
+static time_t g_lastFlyoutMinRendered = 0;
 
 // Cached Pill Placement & Cropping (supports smooth clipping at monitor edges during slide)
 struct PillPlacement {
@@ -452,6 +528,7 @@ static IDWriteTextFormat* g_pFmtFlyoutPct = nullptr;
 static IDWriteTextFormat* g_pFmtFlyoutStatus = nullptr;
 static IDWriteTextFormat* g_pFmtFlyoutLabel = nullptr;
 static IDWriteTextFormat* g_pFmtFlyoutBtn = nullptr;
+static IDWriteTextFormat* g_pFmtFlyoutMeta = nullptr;
 
 // Flyout Render Target & Cached Brushes/Bitmaps
 static ID2D1HwndRenderTarget* g_pRenderTargetFlyout = nullptr;
@@ -471,6 +548,7 @@ static ID2D1Bitmap* g_pBmpPillLeft = nullptr;
 static ID2D1Bitmap* g_pBmpPillRight = nullptr;
 static ID2D1Bitmap* g_pBmpPillCase = nullptr;
 static ID2D1SolidColorBrush* g_pPillWhiteBrush = nullptr;
+static ID2D1SolidColorBrush* g_pPillDimBrush = nullptr;
 static ID2D1SolidColorBrush* g_pPillHoverBrush = nullptr;
 static ID2D1SolidColorBrush* g_pPillBgBrush = nullptr;
 static ID2D1SolidColorBrush* g_pPillBorderBrush = nullptr;
@@ -789,8 +867,8 @@ static bool SendRfcommPacket(SOCKET s, unsigned char& opId, unsigned short comma
     return true;
 }
 
-static void ParseBatteryFrame(const unsigned char* p, size_t len) {
-    if (len < 1) return;
+static bool ParseBatteryFrame(const unsigned char* p, size_t len) {
+    if (len < 1) return false;
     int count = p[0];
     bool hasL = false, hasR = false, hasC = false;
     int l = -1, r = -1, c = -1;
@@ -822,8 +900,12 @@ static void ParseBatteryFrame(const unsigned char* p, size_t len) {
     }
 
     bool changed = false;
+    bool saveCaseToStore = false;
+    int savedCasePct = -1;
+    time_t savedCaseTime = 0;
     {
         std::unique_lock<std::shared_mutex> lock(g_stateMutex);
+        time_t now = time(nullptr);
         if (hasL && (g_state.batteryLeft != l || g_state.chargingLeft != cl)) {
             g_state.batteryLeft = l;
             g_state.chargingLeft = cl;
@@ -834,17 +916,43 @@ static void ParseBatteryFrame(const unsigned char* p, size_t len) {
             g_state.chargingRight = cr;
             changed = true;
         }
-        if (hasC && (g_state.batteryCase != c || g_state.chargingCase != cc)) {
-            g_state.batteryCase = c;
-            g_state.chargingCase = cc;
-            changed = true;
+        if (hasC) {
+            if (c >= 0) {
+                if (g_state.batteryCase != c || g_state.chargingCase != cc || !g_state.caseIsLive) {
+                    g_state.batteryCase = c;
+                    g_state.chargingCase = cc;
+                    g_state.caseIsLive = true;
+                    changed = true;
+                }
+                bool pctChanged = (g_state.lastKnownCaseBattery != c);
+                bool timeStale = (g_state.lastKnownCaseUpdated == 0 || (now - g_state.lastKnownCaseUpdated) >= 60);
+                g_state.lastKnownCaseBattery = c;
+                g_state.lastKnownCaseUpdated = now;
+                if (pctChanged || timeStale) {
+                    saveCaseToStore = true;
+                    savedCasePct = c;
+                    savedCaseTime = now;
+                }
+            } else {
+                // Case lid closed / sleeping: drop live flag but retain lastKnownCaseBattery + timestamp
+                if (g_state.caseIsLive || g_state.batteryCase != -1 || g_state.chargingCase) {
+                    g_state.batteryCase = -1;
+                    g_state.chargingCase = false;
+                    g_state.caseIsLive = false;
+                    changed = true;
+                }
+            }
         }
         bool newHasData = (g_state.batteryLeft >= 0 || g_state.batteryRight >= 0);
         if (g_state.hasData != newHasData) {
             g_state.hasData = newHasData;
             changed = true;
         }
-        g_state.lastUpdated = time(nullptr);
+        g_state.lastUpdated = now;
+    }
+
+    if (saveCaseToStore) {
+        SaveLastKnownCaseBattery(savedCasePct, savedCaseTime);
     }
 
     // Only wake the UI thread when visible state actually changed.
@@ -853,6 +961,7 @@ static void ParseBatteryFrame(const unsigned char* p, size_t len) {
                       l, static_cast<int>(cl), r, static_cast<int>(cr), c, static_cast<int>(cc));
         PostDataUpdated();
     }
+    return (hasC && c >= 0);
 }
 
 static void ParseAncFrame(unsigned short cmd, const unsigned char* p, size_t len) {
@@ -1081,6 +1190,10 @@ static void BluetoothWorkerProc() {
         ULONGLONG lastPollTime = now;
         ULONGLONG pollSentTime = now;
         ULONGLONG pendingAncReadAt = now + 100; // Non-blocking delay before initial 0xC01E query
+        // Improvement (v1.4.3): One quick follow-up battery query if the very first reply
+        // after opening the case omitted 0x04 while the case MCU was waking up.
+        ULONGLONG pendingCaseRetryAt = now + 1500;
+        bool gotLiveCaseThisSession = false;
         bool awaitingPollReply = true;
         int pollRetryCount = 0;
 
@@ -1101,6 +1214,7 @@ static void BluetoothWorkerProc() {
             clampWait(lastLinkCheckTime + LINK_CHECK_INTERVAL_MS);
             clampWait(lastPollTime + static_cast<ULONGLONG>(pollInterval) * 1000ULL);
             if (pendingAncReadAt != 0) clampWait(pendingAncReadAt);
+            if (pendingCaseRetryAt != 0) clampWait(pendingCaseRetryAt);
             if (awaitingPollReply) clampWait(pollSentTime + POLL_REPLY_TIMEOUT_MS);
 
             DWORD wr = WSAWaitForMultipleEvents(3, loopHandles, FALSE, waitMs, FALSE);
@@ -1197,7 +1311,10 @@ static void BluetoothWorkerProc() {
                                 if (cmd == 0x4007 || cmd == 0xE001) {
                                     awaitingPollReply = false;
                                     pollRetryCount = 0;
-                                    ParseBatteryFrame(payload, pLen);
+                                    if (ParseBatteryFrame(payload, pLen)) {
+                                        gotLiveCaseThisSession = true;
+                                        pendingCaseRetryAt = 0;
+                                    }
                                 } else if (cmd == 0x401E || cmd == 0xE003) {
                                     ParseAncFrame(cmd, payload, pLen);
                                 }
@@ -1243,6 +1360,17 @@ static void BluetoothWorkerProc() {
             if (pendingAncReadAt != 0 && now >= pendingAncReadAt) {
                 pendingAncReadAt = 0;
                 if (!SendRfcommPacket(s, opId, 0xC01E)) break;
+            }
+
+            // One-shot follow-up query shortly after connect if case battery wasn't in the first frame
+            if (pendingCaseRetryAt != 0 && now >= pendingCaseRetryAt) {
+                pendingCaseRetryAt = 0;
+                if (!gotLiveCaseThisSession) {
+                    if (!SendRfcommPacket(s, opId, 0xC007)) break;
+                    lastPollTime = now;
+                    pollSentTime = now;
+                    awaitingPollReply = true;
+                }
             }
 
             // Heartbeat timeout fallback (1 retry, then treat as disconnected)
@@ -1506,9 +1634,11 @@ static float CalcPillItemWidthDip(bool charging) {
 }
 
 static float CalcPillWidthDip(const BudsBatteryState& state, bool showCase) {
+    bool caseLive = false;
+    int casePct = GetEffectiveCaseBattery(state, &caseLive);
     float w = 8.0f + CalcPillItemWidthDip(state.chargingLeft) + CalcPillItemWidthDip(state.chargingRight);
-    if (showCase && state.batteryCase >= 0) {
-        w += CalcPillItemWidthDip(state.chargingCase);
+    if (showCase && casePct >= 0) {
+        w += CalcPillItemWidthDip(caseLive && state.chargingCase);
     }
     return w + 6.0f;
 }
@@ -1696,6 +1826,7 @@ static void DiscardTextFormats() {
     SafeRelease(g_pFmtFlyoutStatus);
     SafeRelease(g_pFmtFlyoutLabel);
     SafeRelease(g_pFmtFlyoutBtn);
+    SafeRelease(g_pFmtFlyoutMeta);
 }
 
 static void EnsureTextFormats() {
@@ -1732,6 +1863,7 @@ static void EnsureTextFormats() {
     initCenterFmt(g_pFmtFlyoutStatus, L"Segoe UI Variable Text", DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.5f);
     initCenterFmt(g_pFmtFlyoutLabel, L"NType 82", DWRITE_FONT_WEIGHT_NORMAL, 11.5f);
     initCenterFmt(g_pFmtFlyoutBtn, L"NType 82", DWRITE_FONT_WEIGHT_NORMAL, 12.0f);
+    initCenterFmt(g_pFmtFlyoutMeta, L"Segoe UI Variable Text", DWRITE_FONT_WEIGHT_NORMAL, 9.5f);
 }
 
 static void DiscardFlyoutResources() {
@@ -1752,6 +1884,7 @@ static void DiscardPillResources() {
     SafeRelease(g_pBmpPillRight);
     SafeRelease(g_pBmpPillCase);
     SafeRelease(g_pPillWhiteBrush);
+    SafeRelease(g_pPillDimBrush);
     SafeRelease(g_pPillHoverBrush);
     SafeRelease(g_pPillBgBrush);
     SafeRelease(g_pPillBorderBrush);
@@ -1854,6 +1987,7 @@ static HRESULT CreatePillResources() {
     g_pDCRenderTargetPill->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
     g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &g_pPillWhiteBrush);
+    g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.72f), &g_pPillDimBrush);
     g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f), &g_pPillHoverBrush);
     g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.75f), &g_pPillBgBrush);
     g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), &g_pPillBorderBrush);
@@ -1879,7 +2013,7 @@ static bool RenderPillBitmap(HWND hWnd, const BudsBatteryState& state, bool show
     if (!hWnd || !IsWindow(hWnd)) return false;
     if (width <= 0 || height <= 0) return false;
     if (FAILED(CreatePillResources())) return false;
-    if (!g_pDCRenderTargetPill || !g_pPillWhiteBrush || !g_pPillHoverBrush ||
+    if (!g_pDCRenderTargetPill || !g_pPillWhiteBrush || !g_pPillDimBrush || !g_pPillHoverBrush ||
         !g_pPillBgBrush || !g_pPillBorderBrush) {
         return false;
     }
@@ -1952,7 +2086,7 @@ static bool RenderPillBitmap(HWND hWnd, const BudsBatteryState& state, bool show
     const float iconSize = 20.0f;
     const float iconY = (dipH - iconSize) / 2.0f;
 
-    auto DrawAspectBitmapPill = [&](ID2D1Bitmap* pBmp, float boxX, float boxY, float boxW, float boxH) {
+    auto DrawAspectBitmapPill = [&](ID2D1Bitmap* pBmp, float boxX, float boxY, float boxW, float boxH, float opacity) {
         if (!pBmp) return;
         D2D1_SIZE_F sz = pBmp->GetSize();
         if (sz.width <= 0.0f || sz.height <= 0.0f) return;
@@ -1962,11 +2096,11 @@ static bool RenderPillBitmap(HWND hWnd, const BudsBatteryState& state, bool show
         float dx = boxX + (boxW - dw) / 2.0f;
         float dy = boxY + (boxH - dh) / 2.0f;
         g_pDCRenderTargetPill->DrawBitmap(pBmp, D2D1::RectF(dx, dy, dx + dw, dy + dh),
-                                          1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                                          opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     };
 
-    auto DrawBudItem = [&](ID2D1Bitmap* pBmp, int pct, bool charging) {
-        DrawAspectBitmapPill(pBmp, curX, iconY, iconSize, iconSize);
+    auto DrawBudItem = [&](ID2D1Bitmap* pBmp, int pct, bool charging, bool dimmed) {
+        DrawAspectBitmapPill(pBmp, curX, iconY, iconSize, iconSize, dimmed ? 0.68f : 1.0f);
         const float textW = charging ? 52.0f : 40.0f;
         const float textX = curX + iconSize + 4.0f;
 
@@ -1980,15 +2114,19 @@ static bool RenderPillBitmap(HWND hWnd, const BudsBatteryState& state, bool show
 
         if (g_pFmtPill) {
             D2D1_RECT_F txtRc = D2D1::RectF(textX, 0.0f, textX + textW, dipH);
-            g_pDCRenderTargetPill->DrawText(str, static_cast<UINT32>(wcslen(str)), g_pFmtPill, txtRc, g_pPillWhiteBrush);
+            g_pDCRenderTargetPill->DrawText(str, static_cast<UINT32>(wcslen(str)), g_pFmtPill, txtRc,
+                                            dimmed ? g_pPillDimBrush : g_pPillWhiteBrush);
         }
         curX += CalcPillItemWidthDip(charging);
     };
 
-    DrawBudItem(g_pBmpPillLeft, state.batteryLeft, state.chargingLeft);
-    DrawBudItem(g_pBmpPillRight, state.batteryRight, state.chargingRight);
-    if (showCase && state.batteryCase >= 0) {
-        DrawBudItem(g_pBmpPillCase, state.batteryCase, state.chargingCase);
+    DrawBudItem(g_pBmpPillLeft, state.batteryLeft, state.chargingLeft, false);
+    DrawBudItem(g_pBmpPillRight, state.batteryRight, state.chargingRight, false);
+    bool caseLive = false;
+    int displayCasePct = GetEffectiveCaseBattery(state, &caseLive);
+    if (showCase && displayCasePct >= 0) {
+        // Show cached case battery slightly dimmed when the case lid is closed
+        DrawBudItem(g_pBmpPillCase, displayCasePct, caseLive && state.chargingCase, !caseLive);
     }
 
     HRESULT hrEnd = g_pDCRenderTargetPill->EndDraw();
@@ -2140,8 +2278,9 @@ static FlyoutLayout GetFlyoutLayout(float width) {
     FlyoutLayout l = {};
     const float colY = 66.0f;
     const float imgBoxH = 68.0f;
-    const float ancHeaderY = colY + imgBoxH + 62.0f;
-    const float btnY = ancHeaderY + 22.0f;
+    // Leave room for the case sub-label and the full-width battery updated timestamp line
+    const float ancHeaderY = colY + imgBoxH + 92.0f; // 226.0f
+    const float btnY = ancHeaderY + 22.0f;           // 248.0f
     const float btnW = 104.0f;
     const float btnH = 36.0f;
     const float btnGap = 8.0f;
@@ -2151,7 +2290,7 @@ static FlyoutLayout GetFlyoutLayout(float width) {
     l.transBtn = D2D1::RectF(btnStartX + btnW + btnGap, btnY, btnStartX + (btnW + btnGap) + btnW, btnY + btnH);
     l.offBtn = D2D1::RectF(btnStartX + (btnW + btnGap) * 2.0f, btnY, btnStartX + (btnW + btnGap) * 2.0f + btnW, btnY + btnH);
 
-    const float footY = btnY + btnH + 18.0f;
+    const float footY = btnY + btnH + 16.0f; // 300.0f
     l.syncBtn = D2D1::RectF(20.0f, footY - 4.0f, width - 20.0f, footY + 24.0f);
     return l;
 }
@@ -2199,7 +2338,7 @@ static void RenderFlyout(HWND hWnd) {
     g_pRenderTargetFlyout->BeginDraw();
     g_pRenderTargetFlyout->Clear(D2D1::ColorF(0.08f, 0.08f, 0.10f, 0.40f));
 
-    auto DrawAspectBitmapFlyout = [&](ID2D1Bitmap* pBmp, float boxX, float boxY, float boxW, float boxH) {
+    auto DrawAspectBitmapFlyout = [&](ID2D1Bitmap* pBmp, float boxX, float boxY, float boxW, float boxH, float opacity) {
         if (!pBmp) return;
         D2D1_SIZE_F sz = pBmp->GetSize();
         if (sz.width <= 0.0f || sz.height <= 0.0f) return;
@@ -2209,7 +2348,7 @@ static void RenderFlyout(HWND hWnd) {
         float dx = boxX + (boxW - dw) / 2.0f;
         float dy = boxY + (boxH - dh) / 2.0f;
         g_pRenderTargetFlyout->DrawBitmap(pBmp, D2D1::RectF(dx, dy, dx + dw, dy + dh),
-                                          1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                                          opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     };
 
     // 1. Title
@@ -2237,8 +2376,9 @@ static void RenderFlyout(HWND hWnd) {
     const float colY = 66.0f;
     const float imgBoxH = 68.0f;
 
-    auto DrawBudCol = [&](float x, const wchar_t* label, ID2D1Bitmap* pBmp, int pct, bool charging) {
-        DrawAspectBitmapFlyout(pBmp, x, colY, colW, imgBoxH);
+    auto DrawBudCol = [&](float x, const wchar_t* label, ID2D1Bitmap* pBmp, int pct, bool charging,
+                          bool dimmed, const std::wstring& subText) {
+        DrawAspectBitmapFlyout(pBmp, x, colY, colW, imgBoxH, dimmed ? 0.68f : 1.0f);
 
         if (g_pFmtFlyoutLabel) {
             D2D1_RECT_F lblRc = D2D1::RectF(x, colY + imgBoxH + 4.0f, x + colW, colY + imgBoxH + 20.0f);
@@ -2253,9 +2393,10 @@ static void RenderFlyout(HWND hWnd) {
             swprintf_s(strPct, L"--%%");
         }
 
+        ID2D1SolidColorBrush* valBrush = dimmed ? g_pFlyoutMutedBrush : g_pFlyoutWhiteBrush;
         if (g_pFmtFlyoutPct) {
             D2D1_RECT_F pctRc = D2D1::RectF(x, colY + imgBoxH + 22.0f, x + colW, colY + imgBoxH + 46.0f);
-            g_pRenderTargetFlyout->DrawText(strPct, static_cast<UINT32>(wcslen(strPct)), g_pFmtFlyoutPct, pctRc, g_pFlyoutWhiteBrush);
+            g_pRenderTargetFlyout->DrawText(strPct, static_cast<UINT32>(wcslen(strPct)), g_pFmtFlyoutPct, pctRc, valBrush);
         }
 
         const float barW = 60.0f;
@@ -2264,13 +2405,47 @@ static void RenderFlyout(HWND hWnd) {
         g_pRenderTargetFlyout->FillRectangle(D2D1::RectF(barX, barY, barX + barW, barY + 2.0f), g_pFlyoutBarTrackBrush);
         if (pct > 0) {
             float fillW = (std::min)(barW, barW * static_cast<float>(pct) / 100.0f);
-            g_pRenderTargetFlyout->FillRectangle(D2D1::RectF(barX, barY, barX + fillW, barY + 2.0f), g_pFlyoutWhiteBrush);
+            g_pRenderTargetFlyout->FillRectangle(D2D1::RectF(barX, barY, barX + fillW, barY + 2.0f), valBrush);
+        }
+
+        if (!subText.empty() && g_pFmtFlyoutMeta) {
+            D2D1_RECT_F metaRc = D2D1::RectF(x, barY + 5.0f, x + colW, barY + 19.0f);
+            g_pRenderTargetFlyout->DrawText(subText.c_str(), static_cast<UINT32>(subText.size()),
+                                            g_pFmtFlyoutMeta, metaRc, g_pFlyoutMutedBrush);
         }
     };
 
-    DrawBudCol(startX, L"LEFT", g_pBmpFlyoutLeft, state.batteryLeft, state.chargingLeft);
-    DrawBudCol(startX + colW + colGap, L"RIGHT", g_pBmpFlyoutRight, state.batteryRight, state.chargingRight);
-    DrawBudCol(startX + (colW + colGap) * 2.0f, L"CASE", g_pBmpFlyoutCase, state.batteryCase, state.chargingCase);
+    const time_t nowTime = time(nullptr);
+    g_lastFlyoutMinRendered = nowTime / 60;
+
+    bool caseLive = false;
+    const int displayCasePct = GetEffectiveCaseBattery(state, &caseLive);
+    std::wstring caseSubText;
+    if (displayCasePct >= 0 && state.lastKnownCaseUpdated > 0) {
+        caseSubText = (caseLive ? L"LIVE · " : L"LAST · ") + FormatTimeHHMM(state.lastKnownCaseUpdated);
+    } else if (displayCasePct < 0) {
+        caseSubText = L"NO DATA";
+    }
+
+    DrawBudCol(startX, L"LEFT", g_pBmpFlyoutLeft, state.batteryLeft, state.chargingLeft, false, L"");
+    DrawBudCol(startX + colW + colGap, L"RIGHT", g_pBmpFlyoutRight, state.batteryRight, state.chargingRight, false, L"");
+    DrawBudCol(startX + (colW + colGap) * 2.0f, L"CASE", g_pBmpFlyoutCase,
+               displayCasePct, caseLive && state.chargingCase, !caseLive, caseSubText);
+
+    // Last battery update timestamp line centered below the 3 columns
+    if (g_pFmtFlyoutMeta) {
+        std::wstring updText;
+        if (state.lastUpdated > 0) {
+            updText = L"UPDATED " + FormatTimeHHMM(state.lastUpdated) + L" (" + FormatRelativeAge(state.lastUpdated, nowTime) + L")";
+        } else if (state.lastKnownCaseUpdated > 0) {
+            updText = L"CASE UPDATED " + FormatTimeHHMM(state.lastKnownCaseUpdated) + L" (" + FormatRelativeAge(state.lastKnownCaseUpdated, nowTime) + L")";
+        }
+        if (!updText.empty()) {
+            D2D1_RECT_F updRc = D2D1::RectF(12.0f, colY + imgBoxH + 70.0f, width - 12.0f, colY + imgBoxH + 85.0f);
+            g_pRenderTargetFlyout->DrawText(updText.c_str(), static_cast<UINT32>(updText.size()),
+                                            g_pFmtFlyoutMeta, updRc, g_pFlyoutMutedBrush);
+        }
+    }
 
     // 4. Noise Control
     FlyoutLayout l = GetFlyoutLayout(width);
@@ -2489,7 +2664,7 @@ static void ToggleFlyout() {
     int gap = static_cast<int>(12 * s);
     int margin = static_cast<int>(8 * s);
     int flyoutW = static_cast<int>(380 * s);
-    int flyoutH = static_cast<int>(330 * s);
+    int flyoutH = static_cast<int>(348 * s);
     int flyoutX = rcPill.left;
     int flyoutY = rcPill.top - flyoutH - gap;
 
@@ -2578,7 +2753,13 @@ static LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
                         g_flyoutCursorLeftAt = now;
                     } else if (now - g_flyoutCursorLeftAt >= FLYOUT_LEAVE_CLOSE_DELAY_MS) {
                         CloseFlyout();
+                        return 0;
                     }
+                }
+                // Refresh relative timestamp ("JUST NOW" -> "1m AGO") once per minute while open
+                time_t curMin = time(nullptr) / 60;
+                if (curMin != g_lastFlyoutMinRendered) {
+                    InvalidateRect(g_hFlyoutWnd, nullptr, FALSE);
                 }
             }
             return 0;
@@ -2645,7 +2826,7 @@ static void UIThreadProc() {
         L"CMFBudsFlyoutWndClass",
         L"CMF Buds Controls",
         WS_POPUP,
-        0, 0, 380, 330,
+        0, 0, 380, 348,
         nullptr, nullptr, hInst, nullptr);
 
     g_hTaskbarPillWnd = CreateWindowExW(
@@ -2766,7 +2947,8 @@ static bool LoadModSettings() {
 // --- Windhawk Lifecycle Callbacks ---
 BOOL Wh_ModInit() {
     LoadModSettings();
-    WriteDebugLog(L"CMF Buds ModInit v1.4.1 starting");
+    LoadLastKnownCaseBattery();
+    WriteDebugLog(L"CMF Buds ModInit v1.4.3 starting");
 
     g_uiReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -2777,12 +2959,12 @@ BOOL Wh_ModInit() {
 
     g_workerThread = std::thread(BluetoothWorkerProc);
 
-    WriteDebugLog(L"CMF Buds ModInit v1.4.1 completed");
+    WriteDebugLog(L"CMF Buds ModInit v1.4.3 completed");
     return TRUE;
 }
 
 void Wh_ModUninit() {
-    WriteDebugLog(L"CMF Buds ModUninit v1.4.1 starting");
+    WriteDebugLog(L"CMF Buds ModUninit v1.4.3 starting");
 
     if (g_stopEvent) SetEvent(g_stopEvent);
     if (g_workerThread.joinable()) g_workerThread.join();
@@ -2797,7 +2979,7 @@ void Wh_ModUninit() {
 
     if (g_uiReadyEvent) { CloseHandle(g_uiReadyEvent); g_uiReadyEvent = nullptr; }
 
-    WriteDebugLog(L"CMF Buds ModUninit v1.4.1 completed cleanly");
+    WriteDebugLog(L"CMF Buds ModUninit v1.4.3 completed cleanly");
 }
 
 void Wh_ModSettingsChanged() {
