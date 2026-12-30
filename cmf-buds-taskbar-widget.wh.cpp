@@ -2,7 +2,7 @@
 // @id              cmf-buds-taskbar-widget
 // @name            CMF Buds Pro 2 Taskbar Battery Widget
 // @description     Minimalist transparent taskbar battery widget and ANC controller for CMF Buds Pro 2 on Windows 11 (connected-only, taskbar-synced, optimized)
-// @version         1.4.0
+// @version         1.4.1
 // @author          tarunboi
 // @github          https://github.com/tarunboi
 // @include         explorer.exe
@@ -12,15 +12,21 @@
 
 // ==WindhawkModReadme==
 /*
-# CMF Buds Pro 2 Taskbar Battery Widget (v1.4.0)
+# CMF Buds Pro 2 Taskbar Battery Widget (v1.4.1)
 
 Optimized, strictly connected-only Windhawk mod for CMF Buds Pro 2 battery
 monitoring and ANC control on Windows 11/10.
 
-- **Author (v1.3.0–v1.4.0 improvements):** Tarun Soni (`tarunboi`) — AI-assisted optimization
+- **Author (v1.3.0–v1.4.1 improvements):** Tarun Soni (`tarunboi`) — AI-assisted optimization
 - **Based on:** `D1verlin/windhawk-cmf-buds-pro-2` (MIT License)
 
 ## Key Improvements
+- **Readable translucent pill background (v1.4.1):** Rounded black pill
+  background (default `75%` opacity via `pillBgOpacity`, subtle hairline border)
+  so icons and percentages stay legible over bright text/windows behind the taskbar.
+- **Independent flyout with 1s leave delay (v1.4.1):** Sliding/auto-hiding the
+  taskbar no longer closes the open controls flyout. It stays open while your
+  cursor is over the flyout or widget and closes 1 second after the cursor leaves.
 - **Real-time taskbar auto-hide sync (v1.4.0):** Tracks `Shell_TrayWnd` with
   `SetWinEventHook` (`EVENT_OBJECT_LOCATIONCHANGE`, `EVENT_OBJECT_SHOW`/`HIDE`)
   plus a short 60 FPS burst timer only while sliding, so the widget rises,
@@ -73,6 +79,9 @@ monitoring and ANC control on Windows 11/10.
 - showCaseBattery: true
   $name: "Показывать заряд кейса"
   $description: "Отображать заряд кейса, когда он доступен в данных"
+- pillBgOpacity: 75
+  $name: "Непрозрачность фона виджета (%)"
+  $description: "Плотность чёрной подложки под виджетом для читаемости (0 = прозрачный фон, 75 = по умолчанию, 100 = сплошной чёрный)"
 - deviceMac: "auto"
   $name: "MAC-адрес CMF Buds"
   $description: "auto для авто-поиска парных CMF/Nothing Buds или конкретный MAC (например 2C:BE:EE:C1:D9:2B)"
@@ -325,6 +334,7 @@ struct ModSettings {
     int pillYOffset = 0;
     bool hideWhenDisconnected = true;
     bool showCaseBattery = true;
+    int pillBgOpacity = 75;
     std::wstring deviceMac = L"auto";
     int pollIntervalSec = 30;
     bool enableDebugLog = false;
@@ -390,6 +400,8 @@ static bool g_tickTimerActive = false;
 static const UINT WM_APP_DATA_UPDATED = WM_APP + 101;
 static const UINT_PTR IDT_UI_TICK_TIMER = 1001;
 static const UINT_PTR IDT_TASKBAR_SYNC_TIMER = 1002; // Short 60fps burst timer only during taskbar slide animations
+static const UINT_PTR IDT_FLYOUT_HOVER_TIMER = 1003; // Tracks cursor while flyout is open (1s leave-to-close)
+static const DWORD FLYOUT_LEAVE_CLOSE_DELAY_MS = 1000;
 
 // Taskbar auto-hide sync hooks & animation state (v1.4.0)
 static HWINEVENTHOOK g_hTaskbarLocHook = nullptr;
@@ -403,6 +415,10 @@ static int g_cachedWidgetsLeft = 0;
 static int g_cachedWidgetsRight = 0;
 static int g_cachedWidgetsTbLeft = 0;
 static int g_cachedWidgetsTbRight = 0;
+
+// Flyout cursor-leave close state (v1.4.1)
+static bool g_flyoutHoverTimerActive = false;
+static ULONGLONG g_flyoutCursorLeftAt = 0;
 
 // Cached Pill Placement & Cropping (supports smooth clipping at monitor edges during slide)
 struct PillPlacement {
@@ -456,6 +472,8 @@ static ID2D1Bitmap* g_pBmpPillRight = nullptr;
 static ID2D1Bitmap* g_pBmpPillCase = nullptr;
 static ID2D1SolidColorBrush* g_pPillWhiteBrush = nullptr;
 static ID2D1SolidColorBrush* g_pPillHoverBrush = nullptr;
+static ID2D1SolidColorBrush* g_pPillBgBrush = nullptr;
+static ID2D1SolidColorBrush* g_pPillBorderBrush = nullptr;
 static HDC g_hPillMemDC = nullptr;
 static HBITMAP g_hPillDIB = nullptr;
 static HGDIOBJ g_hPillOldBmp = nullptr; // Saved so DeleteObject(g_hPillDIB) succeeds cleanly
@@ -465,10 +483,13 @@ static int g_pillDIBH = 0;
 
 // Forward Declarations
 static void PositionTaskbarPill(HWND hWnd, bool forceRender, bool refreshWidgets = false);
-static bool RenderPillBitmap(HWND hWnd, const BudsBatteryState& state, bool showCase, int fullW, int fullH);
+static bool RenderPillBitmap(HWND hWnd, const BudsBatteryState& state, bool showCase, int bgOpacity, int fullW, int fullH);
 static bool PresentPillWindow(HWND hWnd, const PillPlacement& p);
 static bool RenderPillCurrent(HWND hWnd);
 static void HidePill(bool hideFlyout);
+static void CloseFlyout();
+static void StartFlyoutHoverTimer();
+static bool PtInWindowRect(HWND hWnd, const POINT& pt);
 static void UnhookTaskbarHooks();
 static void EnsureTaskbarHooks(HWND hTaskbar);
 static void StartTaskbarAnimBurstTimer();
@@ -1313,6 +1334,37 @@ static bool ShouldShowTaskbarPill(const ModSettings& settings, const BudsBattery
     return !fs;
 }
 
+static bool PtInWindowRect(HWND hWnd, const POINT& pt) {
+    if (!hWnd || !IsWindow(hWnd) || !IsWindowVisible(hWnd)) return false;
+    RECT rc = {};
+    return GetWindowRect(hWnd, &rc) && PtInRect(&rc, pt);
+}
+
+static void StartFlyoutHoverTimer() {
+    HWND hTray = g_hTrayWnd.load(std::memory_order_relaxed);
+    if (!hTray || !IsWindow(hTray)) return;
+    g_flyoutCursorLeftAt = 0;
+    if (!g_flyoutHoverTimerActive) {
+        SetTimer(hTray, IDT_FLYOUT_HOVER_TIMER, 100, nullptr);
+        g_flyoutHoverTimerActive = true;
+    }
+}
+
+static void CloseFlyout() {
+    HWND hTray = g_hTrayWnd.load(std::memory_order_relaxed);
+    if (g_flyoutHoverTimerActive && hTray && IsWindow(hTray)) {
+        KillTimer(hTray, IDT_FLYOUT_HOVER_TIMER);
+    }
+    g_flyoutHoverTimerActive = false;
+    g_flyoutCursorLeftAt = 0;
+
+    if (g_hFlyoutWnd && IsWindow(g_hFlyoutWnd) && IsWindowVisible(g_hFlyoutWnd)) {
+        ShowWindow(g_hFlyoutWnd, SW_HIDE);
+    }
+    g_flyoutHoveredBtn = 0;
+    g_flyoutPressedBtn = 0;
+}
+
 static void StopTaskbarAnimBurstTimer() {
     HWND hTray = g_hTrayWnd.load(std::memory_order_relaxed);
     if (g_animTimerActive && hTray && IsWindow(hTray)) {
@@ -1353,7 +1405,8 @@ static void CALLBACK TaskbarWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
     if (!hwnd || hwnd != g_hHookedTaskbar) return;
 
     if (event == EVENT_OBJECT_HIDE) {
-        HidePill(true);
+        // Improvement (v1.4.1): Hide only the pill when the taskbar hides; let the flyout close via cursor-leave delay.
+        HidePill(false);
         StopTaskbarAnimBurstTimer();
         return;
     }
@@ -1422,10 +1475,8 @@ static void HidePill(bool hideFlyout) {
     g_pillPlace.visW = 0;
     g_pillPlace.visH = 0;
 
-    if (hideFlyout && g_hFlyoutWnd && IsWindow(g_hFlyoutWnd) && IsWindowVisible(g_hFlyoutWnd)) {
-        ShowWindow(g_hFlyoutWnd, SW_HIDE);
-        g_flyoutHoveredBtn = 0;
-        g_flyoutPressedBtn = 0;
+    if (hideFlyout) {
+        CloseFlyout();
     }
 }
 
@@ -1455,11 +1506,11 @@ static float CalcPillItemWidthDip(bool charging) {
 }
 
 static float CalcPillWidthDip(const BudsBatteryState& state, bool showCase) {
-    float w = 6.0f + CalcPillItemWidthDip(state.chargingLeft) + CalcPillItemWidthDip(state.chargingRight);
+    float w = 8.0f + CalcPillItemWidthDip(state.chargingLeft) + CalcPillItemWidthDip(state.chargingRight);
     if (showCase && state.batteryCase >= 0) {
         w += CalcPillItemWidthDip(state.chargingCase);
     }
-    return w + 4.0f;
+    return w + 6.0f;
 }
 
 // --- Position and Sync Pill Seamlessly with Taskbar (Supports Auto-Hide Slide) ---
@@ -1498,7 +1549,7 @@ static void PositionTaskbarPill(HWND hWnd, bool forceRender, bool refreshWidgets
 
     RECT rcTaskbar = {};
     if (!GetWindowRect(hTaskbar, &rcTaskbar)) {
-        HidePill(true);
+        HidePill(false);
         return;
     }
 
@@ -1506,13 +1557,13 @@ static void PositionTaskbarPill(HWND hWnd, bool forceRender, bool refreshWidgets
     HMONITOR hPrimaryMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi = { sizeof(mi) };
     if (!GetMonitorInfoW(hPrimaryMon, &mi)) {
-        HidePill(true);
+        HidePill(false);
         return;
     }
 
-    // Hide cleanly (including flyout) once the taskbar slides off-screen to its auto-hide sliver
+    // Improvement (v1.4.1): Hide only the pill when the taskbar auto-hides; keep the flyout open until cursor leaves.
     if (IsTaskbarSlidOffEdge(rcTaskbar, mi.rcMonitor)) {
-        HidePill(true);
+        HidePill(false);
         return;
     }
 
@@ -1585,15 +1636,8 @@ static void PositionTaskbarPill(HWND hWnd, bool forceRender, bool refreshWidgets
     int visW = visRight - visLeft;
     int visH = visBottom - visTop;
     if (visW <= 1 || visH <= 1) {
-        HidePill(true);
+        HidePill(false);
         return;
-    }
-
-    // Also dismiss the flyout once the taskbar drops more than halfway down
-    if (visH < pillH / 2 && g_hFlyoutWnd && IsWindow(g_hFlyoutWnd) && IsWindowVisible(g_hFlyoutWnd)) {
-        ShowWindow(g_hFlyoutWnd, SW_HIDE);
-        g_flyoutHoveredBtn = 0;
-        g_flyoutPressedBtn = 0;
     }
 
     int srcX = visLeft - x;
@@ -1620,7 +1664,7 @@ static void PositionTaskbarPill(HWND hWnd, bool forceRender, bool refreshWidgets
     next.visH = visH;
 
     if (needRender) {
-        if (!RenderPillBitmap(hWnd, state, settings.showCaseBattery, pillW, pillH)) {
+        if (!RenderPillBitmap(hWnd, state, settings.showCaseBattery, settings.pillBgOpacity, pillW, pillH)) {
             return;
         }
         next.dibReady = true;
@@ -1709,6 +1753,8 @@ static void DiscardPillResources() {
     SafeRelease(g_pBmpPillCase);
     SafeRelease(g_pPillWhiteBrush);
     SafeRelease(g_pPillHoverBrush);
+    SafeRelease(g_pPillBgBrush);
+    SafeRelease(g_pPillBorderBrush);
     SafeRelease(g_pDCRenderTargetPill);
 
     // Fix (v1.3.0): Restore original bitmap before deleting the DIB section.
@@ -1808,7 +1854,9 @@ static HRESULT CreatePillResources() {
     g_pDCRenderTargetPill->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
     g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &g_pPillWhiteBrush);
-    g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f), &g_pPillHoverBrush);
+    g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f), &g_pPillHoverBrush);
+    g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.75f), &g_pPillBgBrush);
+    g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), &g_pPillBorderBrush);
 
     std::wstring pathLeft = GetAssetPath(L"espeon_white_left.png");
     std::wstring pathRight = GetAssetPath(L"espeon_white_right.png");
@@ -1826,11 +1874,15 @@ static HRESULT CreatePillResources() {
 // --- Render Taskbar Pill Bitmap (Full Uncropped Size) ---
 // Improvement (v1.4.0): Separating rendering from presentation lets the taskbar
 // slide animation reposition/crop at 60 FPS with zero Direct2D redraws.
-static bool RenderPillBitmap(HWND hWnd, const BudsBatteryState& state, bool showCase, int width, int height) {
+static bool RenderPillBitmap(HWND hWnd, const BudsBatteryState& state, bool showCase,
+                             int bgOpacity, int width, int height) {
     if (!hWnd || !IsWindow(hWnd)) return false;
     if (width <= 0 || height <= 0) return false;
     if (FAILED(CreatePillResources())) return false;
-    if (!g_pDCRenderTargetPill || !g_pPillWhiteBrush || !g_pPillHoverBrush) return false;
+    if (!g_pDCRenderTargetPill || !g_pPillWhiteBrush || !g_pPillHoverBrush ||
+        !g_pPillBgBrush || !g_pPillBorderBrush) {
+        return false;
+    }
 
     if (!g_hPillMemDC) {
         g_hPillMemDC = CreateCompatibleDC(nullptr);
@@ -1880,12 +1932,23 @@ static bool RenderPillBitmap(HWND hWnd, const BudsBatteryState& state, bool show
     g_pDCRenderTargetPill->BeginDraw();
     g_pDCRenderTargetPill->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
+    // Improvement (v1.4.1): Translucent rounded black pill background (default 75% opacity)
+    // keeps earbud icons & percentages legible over bright windows or text behind the taskbar.
+    const float bgAlpha = static_cast<float>((std::max)(0, (std::min)(100, bgOpacity))) / 100.0f;
+    const float inset = 0.5f;
+    D2D1_ROUNDED_RECT rPill = D2D1::RoundedRect(
+        D2D1::RectF(inset, 2.0f + inset, dipW - inset, dipH - 2.0f - inset),
+        8.0f, 8.0f);
+    if (bgAlpha > 0.01f) {
+        g_pPillBgBrush->SetOpacity(bgAlpha);
+        g_pDCRenderTargetPill->FillRoundedRectangle(rPill, g_pPillBgBrush);
+        g_pDCRenderTargetPill->DrawRoundedRectangle(rPill, g_pPillBorderBrush, 1.0f);
+    }
     if (g_pillHovered) {
-        D2D1_ROUNDED_RECT rPill = D2D1::RoundedRect(D2D1::RectF(0.0f, 2.0f, dipW, dipH - 2.0f), 6.0f, 6.0f);
         g_pDCRenderTargetPill->FillRoundedRectangle(rPill, g_pPillHoverBrush);
     }
 
-    float curX = 6.0f;
+    float curX = 8.0f;
     const float iconSize = 20.0f;
     const float iconY = (dipH - iconSize) / 2.0f;
 
@@ -1971,6 +2034,7 @@ static bool RenderPillCurrent(HWND hWnd) {
     }
     BudsBatteryState state;
     bool showCase = true;
+    int bgOpacity = 75;
     {
         std::shared_lock<std::shared_mutex> lock(g_stateMutex);
         state = g_state;
@@ -1978,8 +2042,9 @@ static bool RenderPillCurrent(HWND hWnd) {
     {
         std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
         showCase = g_settings.showCaseBattery;
+        bgOpacity = g_settings.pillBgOpacity;
     }
-    if (!RenderPillBitmap(hWnd, state, showCase, g_pillPlace.fullW, g_pillPlace.fullH)) {
+    if (!RenderPillBitmap(hWnd, state, showCase, bgOpacity, g_pillPlace.fullW, g_pillPlace.fullH)) {
         return false;
     }
     g_pillPlace.dibReady = true;
@@ -2282,9 +2347,13 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_ACTIVATE: {
             if (LOWORD(wParam) == WA_INACTIVE) {
-                g_flyoutHoveredBtn = 0;
-                g_flyoutPressedBtn = 0;
-                ShowWindow(hWnd, SW_HIDE);
+                POINT pt = {};
+                GetCursorPos(&pt);
+                // Keep the flyout open if deactivation happened while the cursor is still over it or the pill
+                if (PtInWindowRect(hWnd, pt) || PtInWindowRect(g_hTaskbarPillWnd, pt)) {
+                    return 0;
+                }
+                CloseFlyout();
             }
             return 0;
         }
@@ -2386,9 +2455,7 @@ static void ToggleFlyout() {
     if (!g_hFlyoutWnd || !IsWindow(g_hFlyoutWnd)) return;
 
     if (IsWindowVisible(g_hFlyoutWnd)) {
-        g_flyoutHoveredBtn = 0;
-        g_flyoutPressedBtn = 0;
-        ShowWindow(g_hFlyoutWnd, SW_HIDE);
+        CloseFlyout();
         return;
     }
 
@@ -2436,6 +2503,7 @@ static void ToggleFlyout() {
 
     SetWindowPos(g_hFlyoutWnd, HWND_TOPMOST, flyoutX, flyoutY, flyoutW, flyoutH, SWP_SHOWWINDOW);
     SetForegroundWindow(g_hFlyoutWnd);
+    StartFlyoutHoverTimer();
     InvalidateRect(g_hFlyoutWnd, nullptr, FALSE);
 }
 
@@ -2492,6 +2560,25 @@ static LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
                 } else {
                     g_lastAnimTbRect = rcTb;
                     g_tbStableTicks = 0;
+                }
+            } else if (wParam == IDT_FLYOUT_HOVER_TIMER) {
+                // Improvement (v1.4.1): Close flyout 1 second after cursor leaves both flyout and pill
+                if (!g_hFlyoutWnd || !IsWindow(g_hFlyoutWnd) || !IsWindowVisible(g_hFlyoutWnd)) {
+                    CloseFlyout();
+                    return 0;
+                }
+                POINT pt = {};
+                GetCursorPos(&pt);
+                const bool inside = PtInWindowRect(g_hFlyoutWnd, pt) || PtInWindowRect(g_hTaskbarPillWnd, pt);
+                if (inside) {
+                    g_flyoutCursorLeftAt = 0;
+                } else {
+                    ULONGLONG now = GetTickCount64();
+                    if (g_flyoutCursorLeftAt == 0) {
+                        g_flyoutCursorLeftAt = now;
+                    } else if (now - g_flyoutCursorLeftAt >= FLYOUT_LEAVE_CLOSE_DELAY_MS) {
+                        CloseFlyout();
+                    }
                 }
             }
             return 0;
@@ -2596,6 +2683,7 @@ static void UIThreadProc() {
         DispatchMessageW(&msg);
     }
 
+    CloseFlyout();
     UnhookTaskbarHooks();
     if (hTray) {
         if (g_tickTimerActive) {
@@ -2656,6 +2744,8 @@ static bool LoadModSettings() {
     next.showTaskbarPill = (Wh_GetIntSetting(L"showTaskbarPill") != 0);
     next.hideWhenDisconnected = (Wh_GetIntSetting(L"hideWhenDisconnected") != 0);
     next.showCaseBattery = (Wh_GetIntSetting(L"showCaseBattery") != 0);
+    int opacity = Wh_GetIntSetting(L"pillBgOpacity");
+    next.pillBgOpacity = (opacity >= 0 && opacity <= 100) ? opacity : 75;
     next.enableDebugLog = (Wh_GetIntSetting(L"enableDebugLog") != 0);
 
     g_enableDebugLog.store(next.enableDebugLog, std::memory_order_relaxed);
@@ -2676,7 +2766,7 @@ static bool LoadModSettings() {
 // --- Windhawk Lifecycle Callbacks ---
 BOOL Wh_ModInit() {
     LoadModSettings();
-    WriteDebugLog(L"CMF Buds ModInit v1.4.0 starting");
+    WriteDebugLog(L"CMF Buds ModInit v1.4.1 starting");
 
     g_uiReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -2687,12 +2777,12 @@ BOOL Wh_ModInit() {
 
     g_workerThread = std::thread(BluetoothWorkerProc);
 
-    WriteDebugLog(L"CMF Buds ModInit v1.4.0 completed");
+    WriteDebugLog(L"CMF Buds ModInit v1.4.1 completed");
     return TRUE;
 }
 
 void Wh_ModUninit() {
-    WriteDebugLog(L"CMF Buds ModUninit v1.4.0 starting");
+    WriteDebugLog(L"CMF Buds ModUninit v1.4.1 starting");
 
     if (g_stopEvent) SetEvent(g_stopEvent);
     if (g_workerThread.joinable()) g_workerThread.join();
@@ -2707,7 +2797,7 @@ void Wh_ModUninit() {
 
     if (g_uiReadyEvent) { CloseHandle(g_uiReadyEvent); g_uiReadyEvent = nullptr; }
 
-    WriteDebugLog(L"CMF Buds ModUninit v1.4.0 completed cleanly");
+    WriteDebugLog(L"CMF Buds ModUninit v1.4.1 completed cleanly");
 }
 
 void Wh_ModSettingsChanged() {
