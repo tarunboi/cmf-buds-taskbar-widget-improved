@@ -16,7 +16,7 @@ An optimized, strictly connected-only [Windhawk](https://windhawk.net/) mod that
 ### `v1.4.3` — Persistent Case Battery & Last-Updated Timestamps
 - **Preserves last-known case battery**: Saves the last valid `0..100%` case battery reading and its 64-bit timestamp using Windhawk storage (`Wh_SetIntValue` / `Wh_SetStringValue`), so the percentage stays available even after closing the case lid or reconnecting.
 - **Startup case retry**: Schedules one non-blocking follow-up `0xC007` query `1.5s` after connecting if the initial frame omitted `0x04` while the case MCU was waking up.
-- **Shown in both pill and flyout**: Displays the live case battery when available or the last-known reading (slightly dimmed) in both the taskbar pill and the flyout's `CASE` column.
+- **Shown in the flyout (not taskbar pill)**: Displays Left & Right earbuds only in the compact taskbar pill, and shows the live or last-known case battery (slightly dimmed when cached) in the flyout's `CASE` column.
 - **Timestamp display**: Adds `LIVE · HH:MM` / `LAST · HH:MM` under the `CASE` column and a full-width `UPDATED HH:MM (JUST NOW / Nm AGO)` line in the flyout (refreshed once per minute while open; flyout height bumped to `348` DIP for clean spacing).
 
 ### `v1.4.1` — Translucent Dark Pill Background & 1s Flyout Leave Delay
@@ -83,7 +83,7 @@ Settings labels in the `.wh.cpp` header are kept in Russian to match the origina
 | `pillLeftOffset` | `16` | Horizontal offset in pixels from taskbar edge, Widgets, or system tray. |
 | `pillYOffset` | `0` | Vertical fine-tuning offset in pixels (`-` up, `+` down). |
 | `hideWhenDisconnected` | `true` | Show the widget only when earbuds are connected and reporting data; hides pill and flyout on disconnect. |
-| `showCaseBattery` | `true` | Show charging case battery when reported by the earbuds. |
+| `showCaseBattery` | `true` | Show charging case battery in the flyout menu (taskbar pill shows L and R only). |
 | `pillBgOpacity` | `75` | Black pill background opacity in percent (`0` = transparent, `75` = default, `100` = solid black). |
 | `deviceMac` | `auto` | `auto` to detect paired CMF/Nothing buds from the registry, or an explicit MAC address. |
 | `pollIntervalSec` | `30` | Background battery/ANC poll interval in seconds (clamped to `5..3600`). |
