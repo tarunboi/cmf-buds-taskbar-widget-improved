@@ -25,8 +25,8 @@ monitoring and ANC control on Windows 11/10.
   valid case battery percentage and timestamp via Windhawk mod storage
   (`Wh_SetIntValue` / `Wh_SetStringValue`), retries once shortly after connect
   if the first frame omits the case, displays the last-known case percentage in
-  both the taskbar pill and flyout (dimmed when cached), and shows when the
-  battery and case values were last updated.
+  the flyout (dimmed when cached), and shows when the battery and case values
+  were last updated. The taskbar pill shows only Left & Right earbud levels.
 - **Readable translucent pill background (v1.4.1):** Rounded black pill
   background (default `75%` opacity via `pillBgOpacity`, subtle hairline border)
   so icons and percentages stay legible over bright text/windows behind the taskbar.
@@ -83,8 +83,8 @@ monitoring and ANC control on Windows 11/10.
   $name: "Показывать только при подключении"
   $description: "Виджет отображается на панели задач только когда наушники подключены (и скрывается вместе с окном управления при отключении или закрытии кейса)"
 - showCaseBattery: true
-  $name: "Показывать заряд кейса"
-  $description: "Отображать заряд кейса, когда он доступен в данных"
+  $name: "Показывать заряд кейса в меню"
+  $description: "Отображать заряд кейса в выпадающем меню управления (на панели задач отображаются только L и R)"
 - pillBgOpacity: 75
   $name: "Непрозрачность фона виджета (%)"
   $description: "Плотность чёрной подложки под виджетом для читаемости (0 = прозрачный фон, 75 = по умолчанию, 100 = сплошной чёрный)"
@@ -381,36 +381,6 @@ static void ResetConnectionStateLocked(BudsBatteryState& st) {
     st.lastUpdated = 0;
 }
 
-static void SaveLastKnownCaseBattery(int pct, time_t updatedAt) {
-#ifndef WH_STANDALONE_RUNNER
-    if (pct < 0 || pct > 100 || updatedAt <= 0) return;
-    Wh_SetIntValue(L"lastCaseBattery", pct);
-    std::wstring ts = std::to_wstring(static_cast<unsigned long long>(updatedAt));
-    Wh_SetStringValue(L"lastCaseUpdated", ts.c_str());
-#else
-    (void)pct;
-    (void)updatedAt;
-#endif
-}
-
-static void LoadLastKnownCaseBattery() {
-#ifndef WH_STANDALONE_RUNNER
-    int pct = Wh_GetIntValue(L"lastCaseBattery", -1);
-    if (pct >= 0 && pct <= 100) {
-        wchar_t tsBuf[32] = {};
-        time_t ts = 0;
-        if (Wh_GetStringValue(L"lastCaseUpdated", tsBuf, ARRAYSIZE(tsBuf)) > 0) {
-            ts = static_cast<time_t>(_wcstoui64(tsBuf, nullptr, 10));
-        }
-        std::unique_lock<std::shared_mutex> lock(g_stateMutex);
-        g_state.lastKnownCaseBattery = pct;
-        g_state.lastKnownCaseUpdated = ts;
-        WriteDebugLog(L"Loaded cached case battery: %d%% (ts=%llu)",
-                      pct, static_cast<unsigned long long>(ts));
-    }
-#endif
-}
-
 static int GetEffectiveCaseBattery(const BudsBatteryState& st, bool* outIsLive = nullptr) {
     bool live = (st.caseIsLive && st.batteryCase >= 0);
     if (outIsLive) *outIsLive = live;
@@ -453,6 +423,37 @@ static std::atomic<uint64_t> g_btSettingsVersion{1};
 
 static BudsBatteryState g_state;
 static std::shared_mutex g_stateMutex;
+
+// Declared after g_state / g_stateMutex so both are in scope.
+static void SaveLastKnownCaseBattery(int pct, time_t updatedAt) {
+#ifndef WH_STANDALONE_RUNNER
+    if (pct < 0 || pct > 100 || updatedAt <= 0) return;
+    Wh_SetIntValue(L"lastCaseBattery", pct);
+    std::wstring ts = std::to_wstring(static_cast<unsigned long long>(updatedAt));
+    Wh_SetStringValue(L"lastCaseUpdated", ts.c_str());
+#else
+    (void)pct;
+    (void)updatedAt;
+#endif
+}
+
+static void LoadLastKnownCaseBattery() {
+#ifndef WH_STANDALONE_RUNNER
+    int pct = Wh_GetIntValue(L"lastCaseBattery", -1);
+    if (pct >= 0 && pct <= 100) {
+        wchar_t tsBuf[32] = {};
+        time_t ts = 0;
+        if (Wh_GetStringValue(L"lastCaseUpdated", tsBuf, ARRAYSIZE(tsBuf)) > 0) {
+            ts = static_cast<time_t>(_wcstoui64(tsBuf, nullptr, 10));
+        }
+        std::unique_lock<std::shared_mutex> lock(g_stateMutex);
+        g_state.lastKnownCaseBattery = pct;
+        g_state.lastKnownCaseUpdated = ts;
+        WriteDebugLog(L"Loaded cached case battery: %d%% (ts=%llu)",
+                      pct, static_cast<unsigned long long>(ts));
+    }
+#endif
+}
 
 static HANDLE g_stopEvent = nullptr;
 static HANDLE g_wakeEvent = nullptr;
@@ -546,9 +547,7 @@ static ID2D1SolidColorBrush* g_pFlyoutPressBrush = nullptr;
 static ID2D1DCRenderTarget* g_pDCRenderTargetPill = nullptr;
 static ID2D1Bitmap* g_pBmpPillLeft = nullptr;
 static ID2D1Bitmap* g_pBmpPillRight = nullptr;
-static ID2D1Bitmap* g_pBmpPillCase = nullptr;
 static ID2D1SolidColorBrush* g_pPillWhiteBrush = nullptr;
-static ID2D1SolidColorBrush* g_pPillDimBrush = nullptr;
 static ID2D1SolidColorBrush* g_pPillHoverBrush = nullptr;
 static ID2D1SolidColorBrush* g_pPillBgBrush = nullptr;
 static ID2D1SolidColorBrush* g_pPillBorderBrush = nullptr;
@@ -1633,14 +1632,9 @@ static float CalcPillItemWidthDip(bool charging) {
     return 20.0f + 4.0f + (charging ? 52.0f : 40.0f);
 }
 
-static float CalcPillWidthDip(const BudsBatteryState& state, bool showCase) {
-    bool caseLive = false;
-    int casePct = GetEffectiveCaseBattery(state, &caseLive);
-    float w = 8.0f + CalcPillItemWidthDip(state.chargingLeft) + CalcPillItemWidthDip(state.chargingRight);
-    if (showCase && casePct >= 0) {
-        w += CalcPillItemWidthDip(caseLive && state.chargingCase);
-    }
-    return w + 6.0f;
+static float CalcPillWidthDip(const BudsBatteryState& state) {
+    // Taskbar pill intentionally shows only Left and Right earbuds; case battery is shown in the flyout.
+    return 8.0f + CalcPillItemWidthDip(state.chargingLeft) + CalcPillItemWidthDip(state.chargingRight) + 6.0f;
 }
 
 // --- Position and Sync Pill Seamlessly with Taskbar (Supports Auto-Hide Slide) ---
@@ -1701,7 +1695,7 @@ static void PositionTaskbarPill(HWND hWnd, bool forceRender, bool refreshWidgets
     if (tbH <= 0) tbH = 48;
 
     float s = UiScale(hWnd);
-    int pillW = static_cast<int>(std::ceil(CalcPillWidthDip(state, settings.showCaseBattery) * s));
+    int pillW = static_cast<int>(std::ceil(CalcPillWidthDip(state) * s));
     int pillH = static_cast<int>(std::ceil(34.0f * s));
 
     int x = rcTaskbar.left + settings.pillLeftOffset;
@@ -1882,9 +1876,7 @@ static void DiscardFlyoutResources() {
 static void DiscardPillResources() {
     SafeRelease(g_pBmpPillLeft);
     SafeRelease(g_pBmpPillRight);
-    SafeRelease(g_pBmpPillCase);
     SafeRelease(g_pPillWhiteBrush);
-    SafeRelease(g_pPillDimBrush);
     SafeRelease(g_pPillHoverBrush);
     SafeRelease(g_pPillBgBrush);
     SafeRelease(g_pPillBorderBrush);
@@ -1987,20 +1979,17 @@ static HRESULT CreatePillResources() {
     g_pDCRenderTargetPill->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
     g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &g_pPillWhiteBrush);
-    g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.72f), &g_pPillDimBrush);
     g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f), &g_pPillHoverBrush);
     g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.75f), &g_pPillBgBrush);
     g_pDCRenderTargetPill->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), &g_pPillBorderBrush);
 
     std::wstring pathLeft = GetAssetPath(L"espeon_white_left.png");
     std::wstring pathRight = GetAssetPath(L"espeon_white_right.png");
-    std::wstring pathCase = GetAssetPath(L"espeon_case.png");
 
     g_pBmpPillLeft = LoadBitmapFromFile(g_pDCRenderTargetPill, g_pWICFactory, pathLeft.c_str(), 72);
     g_pBmpPillRight = LoadBitmapFromFile(g_pDCRenderTargetPill, g_pWICFactory, pathRight.c_str(), 72);
-    g_pBmpPillCase = LoadBitmapFromFile(g_pDCRenderTargetPill, g_pWICFactory, pathCase.c_str(), 72);
-    WriteDebugLog(L"CreatePillResources: DCRT=%p, BmpL=%p, BmpR=%p, BmpCase=%p",
-                  g_pDCRenderTargetPill, g_pBmpPillLeft, g_pBmpPillRight, g_pBmpPillCase);
+    WriteDebugLog(L"CreatePillResources: DCRT=%p, BmpL=%p, BmpR=%p",
+                  g_pDCRenderTargetPill, g_pBmpPillLeft, g_pBmpPillRight);
 
     return S_OK;
 }
@@ -2013,7 +2002,7 @@ static bool RenderPillBitmap(HWND hWnd, const BudsBatteryState& state, bool show
     if (!hWnd || !IsWindow(hWnd)) return false;
     if (width <= 0 || height <= 0) return false;
     if (FAILED(CreatePillResources())) return false;
-    if (!g_pDCRenderTargetPill || !g_pPillWhiteBrush || !g_pPillDimBrush || !g_pPillHoverBrush ||
+    if (!g_pDCRenderTargetPill || !g_pPillWhiteBrush || !g_pPillHoverBrush ||
         !g_pPillBgBrush || !g_pPillBorderBrush) {
         return false;
     }
@@ -2099,8 +2088,8 @@ static bool RenderPillBitmap(HWND hWnd, const BudsBatteryState& state, bool show
                                           opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     };
 
-    auto DrawBudItem = [&](ID2D1Bitmap* pBmp, int pct, bool charging, bool dimmed) {
-        DrawAspectBitmapPill(pBmp, curX, iconY, iconSize, iconSize, dimmed ? 0.68f : 1.0f);
+    auto DrawBudItem = [&](ID2D1Bitmap* pBmp, int pct, bool charging) {
+        DrawAspectBitmapPill(pBmp, curX, iconY, iconSize, iconSize, 1.0f);
         const float textW = charging ? 52.0f : 40.0f;
         const float textX = curX + iconSize + 4.0f;
 
@@ -2114,20 +2103,14 @@ static bool RenderPillBitmap(HWND hWnd, const BudsBatteryState& state, bool show
 
         if (g_pFmtPill) {
             D2D1_RECT_F txtRc = D2D1::RectF(textX, 0.0f, textX + textW, dipH);
-            g_pDCRenderTargetPill->DrawText(str, static_cast<UINT32>(wcslen(str)), g_pFmtPill, txtRc,
-                                            dimmed ? g_pPillDimBrush : g_pPillWhiteBrush);
+            g_pDCRenderTargetPill->DrawText(str, static_cast<UINT32>(wcslen(str)), g_pFmtPill, txtRc, g_pPillWhiteBrush);
         }
         curX += CalcPillItemWidthDip(charging);
     };
 
-    DrawBudItem(g_pBmpPillLeft, state.batteryLeft, state.chargingLeft, false);
-    DrawBudItem(g_pBmpPillRight, state.batteryRight, state.chargingRight, false);
-    bool caseLive = false;
-    int displayCasePct = GetEffectiveCaseBattery(state, &caseLive);
-    if (showCase && displayCasePct >= 0) {
-        // Show cached case battery slightly dimmed when the case lid is closed
-        DrawBudItem(g_pBmpPillCase, displayCasePct, caseLive && state.chargingCase, !caseLive);
-    }
+    (void)showCase; // Case battery is intentionally displayed in the flyout only, not in the taskbar pill.
+    DrawBudItem(g_pBmpPillLeft, state.batteryLeft, state.chargingLeft);
+    DrawBudItem(g_pBmpPillRight, state.batteryRight, state.chargingRight);
 
     HRESULT hrEnd = g_pDCRenderTargetPill->EndDraw();
     if (hrEnd == D2DERR_RECREATE_TARGET) {
