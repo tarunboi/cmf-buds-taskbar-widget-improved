@@ -2,16 +2,22 @@
 
 An optimized, strictly connected-only [Windhawk](https://windhawk.net/) mod that displays battery levels and ANC controls for **CMF Buds Pro 2** directly on the Windows 11/10 taskbar with a minimalist Nothing OS aesthetic.
 
-- **Author (this improved version):** Tarun Soni ([@tarunboi](https://github.com/tarunboi)) 
+- **Author (this improved version):** Tarun Soni ([@tarunboi](https://github.com/tarunboi)) — *AI-assisted optimization*
 - **Based on:** [D1verlin/windhawk-cmf-buds-pro-2](https://github.com/D1verlin/windhawk-cmf-buds-pro-2) (original mod ID `cmf-buds-taskbar-widget`, MIT License)
-- **Version:** `1.4.3`
+- **Version:** `1.4.4`
 - **Target Process:** `explorer.exe` (`x86-64`)
 
-> **License Note:** This repository preserves the original MIT License notice verbatim and adds a separate copyright line for the v1.3.0–v1.4.3 modifications. Official Nothing OS fonts (`Ndot 57`, `NType 82`) and product renders belong to **Nothing Technology Limited / CMF** and are not bundled here.
+> **License Note:** This repository preserves the original MIT License notice verbatim and adds a separate copyright line for the v1.3.0–v1.4.4 modifications. Official Nothing OS fonts (`Ndot 57`, `NType 82`) and product renders belong to **Nothing Technology Limited / CMF** and are not bundled here.
 
 ---
 
 ## Improvement Notes
+
+### `v1.4.4` — Stability Crash Fix, Auto-Hide Taskbar Rise Fix & ANC Dot Fix
+- **Fixes `explorer.exe` crash (`0x40000015` in `libc++.whl`)**: Replaced global `std::thread`, `std::mutex`, and `std::shared_mutex` with native Win32 `HANDLE` (`CreateThread`) and `SRWLOCK` (zero `atexit` destructors, preventing `std::thread::~thread()` → `std::terminate()` when transient login `explorer.exe` processes exit via `ExitProcess`).
+- **Shell-only initialization**: Only the single `explorer.exe` process owning `Shell_TrayWnd` launches UI and Bluetooth threads (non-blocking `Wh_ModInit()` + `try`/`catch` thread wrappers).
+- **Auto-hide taskbar rise fix**: Skips `IsZoomed()` maximized windows in `IsFullScreenBlockingTaskbar()` (when `ABS_AUTOHIDE` is ON, `rcWork == rcMonitor`, so maximized apps previously fooled the fullscreen check until clicking the taskbar), and keeps the pill visible whenever the auto-hide taskbar itself is raised.
+- **ANC active-dot fix**: Parses `0x401E` / `0xE003` payloads as 3-byte `(type, value, 0)` TLV records for `type == 0x01` (handling `[01 <mode> 00 02 01 00]`, `[01 <mode> 00]`, and legacy `[02 01 00 01 <mode> 00]`), waits `300 ms` before `0xC01E` read-back, and ignores unrecognized mode bytes instead of snapping back to `ANC`.
 
 ### `v1.4.3` — Persistent Case Battery & Last-Updated Timestamps
 - **Preserves last-known case battery**: Saves the last valid `0..100%` case battery reading and its 64-bit timestamp using Windhawk storage (`Wh_SetIntValue` / `Wh_SetStringValue`), so the percentage stays available even after closing the case lid or reconnecting.
