@@ -2,7 +2,7 @@
 // @id              cmf-buds-taskbar-widget
 // @name            CMF Buds Pro 2 Taskbar Battery Widget
 // @description     Minimalist transparent taskbar battery widget and ANC controller for CMF Buds Pro 2 on Windows 11 (connected-only, taskbar-synced, optimized)
-// @version         1.4.3
+// @version         1.4.4
 // @author          tarunboi
 // @github          https://github.com/tarunboi
 // @include         explorer.exe
@@ -12,15 +12,31 @@
 
 // ==WindhawkModReadme==
 /*
-# CMF Buds Pro 2 Taskbar Battery Widget (v1.4.3)
+# CMF Buds Pro 2 Taskbar Battery Widget (v1.4.4)
 
 Optimized, strictly connected-only Windhawk mod for CMF Buds Pro 2 battery
 monitoring and ANC control on Windows 11/10.
 
-- **Author (v1.3.0–v1.4.3 improvements):** Tarun Soni (`tarunboi`) — AI-assisted optimization
+- **Author (v1.3.0–v1.4.4 improvements):** Tarun Soni (`tarunboi`) — AI-assisted optimization
 - **Based on:** `D1verlin/windhawk-cmf-buds-pro-2` (MIT License)
 
 ## Key Improvements
+- **Explorer crash fix (`0x40000015`) & shell-only guard (v1.4.4):** Replaces
+  global `std::thread` / `std::mutex` / `std::shared_mutex` with Win32 `HANDLE`
+  (`CreateThread`) and `SRWLOCK` so transient `explorer.exe` processes exiting
+  via `ExitProcess` never trigger `std::terminate()` in `libc++.whl`. Only the
+  single `explorer.exe` process owning `Shell_TrayWnd` launches UI and Bluetooth
+  threads, and both thread entry points catch exceptions safely.
+- **Auto-hide taskbar rise fix (v1.4.4):** Stops treating maximized
+  (`IsZoomed`) windows as fullscreen when `ABS_AUTOHIDE` sets
+  `rcWork == rcMonitor`, and keeps the pill visible whenever the auto-hide
+  taskbar itself is visibly raised above the screen edge.
+- **ANC mode dot fix (v1.4.4):** Parses `0x401E` and `0xE003` as 3-byte
+  `(type, value, 0)` TLV records (supporting `[01 <mode> 00 02 01 00]`,
+  `[01 <mode> 00]`, and legacy `[02 01 00 01 <mode> 00]`) instead of reading
+  fixed offset `p[4]` (which is always `0x01` in two-record responses and
+  snapped the active dot back to `ANC`). Waits `300 ms` before `0xC01E`
+  read-back and ignores unrecognized mode bytes.
 - **Persistent last-known case battery & timestamps (v1.4.3):** Saves the latest
   valid case battery percentage and timestamp via Windhawk mod storage
   (`Wh_SetIntValue` / `Wh_SetStringValue`), retries once shortly after connect
@@ -125,10 +141,7 @@ monitoring and ANC control on Windows 11/10.
 #include <ctime>
 #include <cwchar>
 #include <cwctype>
-#include <mutex>
-#include <shared_mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 template <typename T>
@@ -139,11 +152,29 @@ static inline void SafeRelease(T*& p) {
     }
 }
 
+// Improvement (v1.4.4): Native SRWLOCK wrappers have zero C++ atexit destructors,
+// preventing libc++ abort/terminate crashes during ExitProcess / DLL_PROCESS_DETACH.
+struct SrwSharedGuard {
+    SRWLOCK& lock;
+    explicit SrwSharedGuard(SRWLOCK& l) : lock(l) { AcquireSRWLockShared(&lock); }
+    ~SrwSharedGuard() { ReleaseSRWLockShared(&lock); }
+    SrwSharedGuard(const SrwSharedGuard&) = delete;
+    SrwSharedGuard& operator=(const SrwSharedGuard&) = delete;
+};
+
+struct SrwExclusiveGuard {
+    SRWLOCK& lock;
+    explicit SrwExclusiveGuard(SRWLOCK& l) : lock(l) { AcquireSRWLockExclusive(&lock); }
+    ~SrwExclusiveGuard() { ReleaseSRWLockExclusive(&lock); }
+    SrwExclusiveGuard(const SrwExclusiveGuard&) = delete;
+    SrwExclusiveGuard& operator=(const SrwExclusiveGuard&) = delete;
+};
+
 // --- Debug Logging ---
-// Improvement (v1.3.0): Disk logging is now opt-in (enableDebugLog = false),
-// serialized with a mutex, and truncated above 512 KB so it never bloats %TEMP%.
+// Improvement (v1.3.0 / v1.4.4): Disk logging is opt-in (enableDebugLog = false),
+// guarded by SRWLOCK with a fixed char buffer (no static C++ destructors), and capped at 512 KB.
 static std::atomic<bool> g_enableDebugLog{false};
-static std::mutex g_logMutex;
+static SRWLOCK g_logLock = SRWLOCK_INIT;
 
 static void WriteDebugLog(const wchar_t* fmt, ...) {
     const bool logToFile = g_enableDebugLog.load(std::memory_order_relaxed);
@@ -163,12 +194,12 @@ static void WriteDebugLog(const wchar_t* fmt, ...) {
 
     if (!logToFile) return;
 
-    std::lock_guard<std::mutex> lock(g_logMutex);
-    static std::wstring s_logFile;
-    if (s_logFile.empty()) {
+    SrwExclusiveGuard lock(g_logLock);
+    static wchar_t s_logFile[MAX_PATH] = {};
+    if (s_logFile[0] == L'\0') {
         wchar_t tempPath[MAX_PATH] = {};
         if (GetTempPathW(MAX_PATH, tempPath)) {
-            s_logFile = std::wstring(tempPath) + L"cmf-buds-widget.log";
+            swprintf_s(s_logFile, L"%lscmf-buds-widget.log", tempPath);
         } else {
             return;
         }
@@ -176,14 +207,14 @@ static void WriteDebugLog(const wchar_t* fmt, ...) {
 
     const wchar_t* mode = L"a, ccs=UTF-8";
     WIN32_FILE_ATTRIBUTE_DATA fad = {};
-    if (GetFileAttributesExW(s_logFile.c_str(), GetFileExInfoStandard, &fad)) {
+    if (GetFileAttributesExW(s_logFile, GetFileExInfoStandard, &fad)) {
         ULONGLONG sz = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
         if (sz > 512ULL * 1024ULL) {
             mode = L"w, ccs=UTF-8";
         }
     }
 
-    FILE* f = _wfopen(s_logFile.c_str(), mode);
+    FILE* f = _wfopen(s_logFile, mode);
     if (f) {
         time_t t = time(nullptr);
         struct tm tmInfo = {};
@@ -418,13 +449,13 @@ static std::wstring FormatRelativeAge(time_t t, time_t now) {
 
 // --- Global State ---
 static ModSettings g_settings;
-static std::shared_mutex g_settingsMutex;
+static SRWLOCK g_settingsLock = SRWLOCK_INIT;
 static std::atomic<uint64_t> g_btSettingsVersion{1};
 
 static BudsBatteryState g_state;
-static std::shared_mutex g_stateMutex;
+static SRWLOCK g_stateLock = SRWLOCK_INIT;
 
-// Declared after g_state / g_stateMutex so both are in scope.
+// Declared after g_state / g_stateLock so both are in scope.
 static void SaveLastKnownCaseBattery(int pct, time_t updatedAt) {
 #ifndef WH_STANDALONE_RUNNER
     if (pct < 0 || pct > 100 || updatedAt <= 0) return;
@@ -446,7 +477,7 @@ static void LoadLastKnownCaseBattery() {
         if (Wh_GetStringValue(L"lastCaseUpdated", tsBuf, ARRAYSIZE(tsBuf)) > 0) {
             ts = static_cast<time_t>(_wcstoui64(tsBuf, nullptr, 10));
         }
-        std::unique_lock<std::shared_mutex> lock(g_stateMutex);
+        SrwExclusiveGuard lock(g_stateLock);
         g_state.lastKnownCaseBattery = pct;
         g_state.lastKnownCaseUpdated = ts;
         WriteDebugLog(L"Loaded cached case battery: %d%% (ts=%llu)",
@@ -461,15 +492,13 @@ static HANDLE g_wakeEvent = nullptr;
 // strictly on the Bluetooth worker thread (no UI stalls, no g_opId/stream races).
 static std::atomic<int> g_pendingAncMode{0};
 static std::atomic<bool> g_forceSyncRequested{false};
-static std::thread g_workerThread;
 
-// UI Handles
+// UI Handles & Win32 Thread Handle (v1.4.4: no global std::thread -> zero std::terminate on ExitProcess)
 static std::atomic<HWND> g_hTrayWnd{nullptr};
 static HWND g_hFlyoutWnd = nullptr;
 static HWND g_hTaskbarPillWnd = nullptr;
-static std::thread g_uiThread;
-static HANDLE g_uiReadyEvent = nullptr;
-static DWORD g_uiThreadId = 0;
+static HANDLE g_uiThread = nullptr;
+static std::atomic<DWORD> g_uiThreadId{0};
 static UINT g_uTaskbarRestartMsg = 0;
 static bool g_tickTimerActive = false;
 
@@ -903,7 +932,7 @@ static bool ParseBatteryFrame(const unsigned char* p, size_t len) {
     int savedCasePct = -1;
     time_t savedCaseTime = 0;
     {
-        std::unique_lock<std::shared_mutex> lock(g_stateMutex);
+        SrwExclusiveGuard lock(g_stateLock);
         time_t now = time(nullptr);
         if (hasL && (g_state.batteryLeft != l || g_state.chargingLeft != cl)) {
             g_state.batteryLeft = l;
@@ -966,26 +995,47 @@ static bool ParseBatteryFrame(const unsigned char* p, size_t len) {
 static void ParseAncFrame(unsigned short cmd, const unsigned char* p, size_t len) {
     if (len < 1) return;
 
-    // 0x401E (RespAnc, len=6): [02 01 00 01 wireVal 00] -> wireVal at p[4]
-    // 0xE003 (EventAnc, len=3): [01 wireVal 00] -> wireVal at p[1]
-    unsigned char raw = 0x05;
-    if (cmd == 0x401E) {
-        if (len >= 5) raw = p[4];
-        else if (len >= 2) raw = p[1];
-        else raw = p[0];
-    } else {
-        if (len >= 2) raw = p[1];
-        else raw = p[0];
+    // Fix (v1.4.4): CMF/Nothing 0x401E and 0xE003 payloads carry 3-byte TLV records:
+    //   [type, value, 0x00] where type 0x01 holds the active ANC mode byte.
+    // Example: [01 07 00 02 01 00] (Transparency) or [01 05 00 02 01 00] (Off).
+    // Reading fixed p[4] always grabbed 0x01 from the second record and snapped the dot back to ANC!
+    // Scanning 3-byte records for type==0x01 supports [01 mode 00 02 01 00], [01 mode 00], and [02 01 00 01 mode 00].
+    bool found = false;
+    unsigned char raw = 0;
+    for (size_t i = 0; i + 2 < len; i += 3) {
+        if (p[i] == 0x01) {
+            raw = p[i + 1];
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        if (len == 2) { raw = p[1]; found = true; }
+        else if (len == 1) { raw = p[0]; found = true; }
     }
 
-    int mode = 3; // Default Off
-    if (raw == 0x05) mode = 3;
-    else if (raw == 0x07) mode = 2;
-    else if (raw >= 0x01 && raw <= 0x04) mode = 1;
+    int mode = 0;
+    if (found) {
+        if (raw == 0x05) mode = 3;                     // Off
+        else if (raw == 0x07) mode = 2;                // Transparency
+        else if (raw >= 0x01 && raw <= 0x04) mode = 1; // ANC (High/Mid/Low/Adaptive)
+    }
+
+    if (g_enableDebugLog.load(std::memory_order_relaxed)) {
+        wchar_t hexBuf[128] = {};
+        size_t pos = 0;
+        for (size_t i = 0; i < len && i < 24 && pos + 4 < ARRAYSIZE(hexBuf); ++i) {
+            pos += static_cast<size_t>(swprintf_s(hexBuf + pos, ARRAYSIZE(hexBuf) - pos, L"%02X ", p[i]));
+        }
+        WriteDebugLog(L"ParseAncFrame: cmd=0x%04X len=%zu bytes=[%ls] found=%d raw=0x%02X -> mode=%d",
+                      cmd, len, hexBuf, static_cast<int>(found), static_cast<unsigned int>(raw), mode);
+    }
+
+    if (mode == 0) return; // Ignore unrecognized bytes instead of forcing a fallback mode
 
     bool changed = false;
     {
-        std::unique_lock<std::shared_mutex> lock(g_stateMutex);
+        SrwExclusiveGuard lock(g_stateLock);
         if (g_state.ancMode != mode) {
             g_state.ancMode = mode;
             changed = true;
@@ -993,8 +1043,6 @@ static void ParseAncFrame(unsigned short cmd, const unsigned char* p, size_t len
     }
 
     if (changed) {
-        WriteDebugLog(L"ParseAncFrame: cmd=0x%04X, len=%zu, raw=0x%02X -> mode=%d",
-                      cmd, len, static_cast<unsigned int>(raw), mode);
         PostDataUpdated();
     }
 }
@@ -1008,7 +1056,7 @@ static bool WaitStopOrWake(DWORD ms) {
 static void SetDisconnectedStateAndNotify() {
     bool wasConnected = false;
     {
-        std::unique_lock<std::shared_mutex> lock(g_stateMutex);
+        SrwExclusiveGuard lock(g_stateLock);
         wasConnected = g_state.connected || g_state.hasData;
         ResetConnectionStateLocked(g_state);
     }
@@ -1048,7 +1096,7 @@ static void BluetoothWorkerProc() {
         std::wstring configuredMac;
         int pollInterval = 30;
         {
-            std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
+            SrwSharedGuard lock(g_settingsLock);
             configuredMac = g_settings.deviceMac;
             pollInterval = (g_settings.pollIntervalSec >= 5) ? g_settings.pollIntervalSec : 30;
         }
@@ -1176,7 +1224,7 @@ static void BluetoothWorkerProc() {
         WriteDebugLog(L"BluetoothWorkerProc: CONNECTED to %ls", cachedMac.c_str());
 
         {
-            std::unique_lock<std::shared_mutex> lock(g_stateMutex);
+            SrwExclusiveGuard lock(g_stateLock);
             ResetConnectionStateLocked(g_state);
             g_state.connected = true;
             g_state.deviceMac = cachedMac;
@@ -1230,7 +1278,7 @@ static void BluetoothWorkerProc() {
                 std::wstring newMac;
                 int newPoll = 30;
                 {
-                    std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
+                    SrwSharedGuard lock(g_settingsLock);
                     newMac = g_settings.deviceMac;
                     newPoll = (g_settings.pollIntervalSec >= 5) ? g_settings.pollIntervalSec : 30;
                 }
@@ -1253,7 +1301,7 @@ static void BluetoothWorkerProc() {
                     }
                     WriteDebugLog(L"Sent ANC switch packet: wireVal=0x%02X, targetMode=%d",
                                   static_cast<unsigned int>(wireVal), ancTarget);
-                    pendingAncReadAt = now + 120;
+                    pendingAncReadAt = now + 300; // Wait for earbuds firmware to finish switching before reading back
                 }
 
                 // Manual force sync requested from UI thread
@@ -1407,6 +1455,23 @@ static void BluetoothWorkerProc() {
     WriteDebugLog(L"BluetoothWorkerProc: exited");
 }
 
+// Returns true when the auto-hide taskbar is slid off the edge (only <=6px sliver left).
+static bool IsTaskbarSlidOffEdge(const RECT& rcTb, const RECT& rcMon) {
+    const int tbW = rcTb.right - rcTb.left;
+    const int tbH = rcTb.bottom - rcTb.top;
+    if (tbW <= 0 || tbH <= 0) return true;
+    const int visW = (std::min)(rcTb.right, rcMon.right) - (std::max)(rcTb.left, rcMon.left);
+    const int visH = (std::min)(rcTb.bottom, rcMon.bottom) - (std::max)(rcTb.top, rcMon.top);
+    return (visW <= 6 || visH <= 6);
+}
+
+static bool IsTaskbarAutoHideEnabled(HWND hTaskbar) {
+    APPBARDATA abd = {};
+    abd.cbSize = sizeof(abd);
+    abd.hWnd = hTaskbar;
+    return (SHAppBarMessage(ABM_GETSTATE, &abd) & ABS_AUTOHIDE) != 0;
+}
+
 // --- Fullscreen & Visibility Helpers ---
 static bool IsFullScreenBlockingTaskbar(HWND hTaskbar) {
     HWND fg = GetForegroundWindow();
@@ -1416,6 +1481,10 @@ static bool IsFullScreenBlockingTaskbar(HWND hTaskbar) {
 
     if (hTaskbar && (fg == hTaskbar || IsChild(hTaskbar, fg))) return false;
     if (!IsWindowVisible(fg) || IsIconic(fg)) return false;
+
+    // Fix (v1.4.4): When taskbar auto-hide is ON, rcWork == rcMonitor, so every maximized
+    // window overlaps rcMonitor and falsely looked "fullscreen" until clicking the taskbar.
+    if (IsZoomed(fg)) return false;
 
     wchar_t cls[64] = {};
     GetClassNameW(fg, cls, ARRAYSIZE(cls));
@@ -1428,6 +1497,17 @@ static bool IsFullScreenBlockingTaskbar(HWND hTaskbar) {
         wcscmp(cls, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0 ||
         wcscmp(cls, L"NotifyIconOverflowWindow") == 0) {
         return false;
+    }
+
+    // If auto-hide is ON and the taskbar itself is visibly raised, always rise with it
+    if (hTaskbar && IsTaskbarAutoHideEnabled(hTaskbar)) {
+        RECT rcTb = {};
+        HMONITOR hPrimary = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO miP = { sizeof(miP) };
+        if (GetWindowRect(hTaskbar, &rcTb) && GetMonitorInfoW(hPrimary, &miP) &&
+            !IsTaskbarSlidOffEdge(rcTb, miP.rcMonitor)) {
+            return false;
+        }
     }
 
     HMONITOR mon = MonitorFromWindow(hTaskbar ? hTaskbar : fg, MONITOR_DEFAULTTONEAREST);
@@ -1607,15 +1687,7 @@ static void HidePill(bool hideFlyout) {
     }
 }
 
-// Returns true when the auto-hide taskbar is slid off the edge (only <=6px sliver left).
-static bool IsTaskbarSlidOffEdge(const RECT& rcTb, const RECT& rcMon) {
-    const int tbW = rcTb.right - rcTb.left;
-    const int tbH = rcTb.bottom - rcTb.top;
-    if (tbW <= 0 || tbH <= 0) return true;
-    const int visW = (std::min)(rcTb.right, rcMon.right) - (std::max)(rcTb.left, rcMon.left);
-    const int visH = (std::min)(rcTb.bottom, rcMon.bottom) - (std::max)(rcTb.top, rcMon.top);
-    return (visW <= 6 || visH <= 6);
-}
+
 
 // Walk upward from hWnd; only re-assert HWND_TOPMOST if Shell_TrayWnd rose above it.
 static bool IsTaskbarAboveWindow(HWND hWnd, HWND hTaskbar) {
@@ -1652,12 +1724,12 @@ static void PositionTaskbarPill(HWND hWnd, bool forceRender, bool refreshWidgets
     // Take consistent locked snapshots (fixes previous unlocked g_state.batteryCase read)
     ModSettings settings;
     {
-        std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
+        SrwSharedGuard lock(g_settingsLock);
         settings = g_settings;
     }
     BudsBatteryState state;
     {
-        std::shared_lock<std::shared_mutex> lock(g_stateMutex);
+        SrwSharedGuard lock(g_stateLock);
         state = g_state;
     }
 
@@ -2157,11 +2229,11 @@ static bool RenderPillCurrent(HWND hWnd) {
     bool showCase = true;
     int bgOpacity = 75;
     {
-        std::shared_lock<std::shared_mutex> lock(g_stateMutex);
+        SrwSharedGuard lock(g_stateLock);
         state = g_state;
     }
     {
-        std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
+        SrwSharedGuard lock(g_settingsLock);
         showCase = g_settings.showCaseBattery;
         bgOpacity = g_settings.pillBgOpacity;
     }
@@ -2314,7 +2386,7 @@ static void RenderFlyout(HWND hWnd) {
 
     BudsBatteryState state;
     {
-        std::shared_lock<std::shared_mutex> lock(g_stateMutex);
+        SrwSharedGuard lock(g_stateLock);
         state = g_state;
     }
 
@@ -2574,7 +2646,7 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
             if (released > 0 && released == pressed) {
                 if (released >= 1 && released <= 3) {
                     {
-                        std::unique_lock<std::shared_mutex> lock(g_stateMutex);
+                        SrwExclusiveGuard lock(g_stateLock);
                         g_state.ancMode = released;
                     }
                     RequestAncChange(released);
@@ -2622,11 +2694,11 @@ static void ToggleFlyout() {
         ModSettings settings;
         BudsBatteryState state;
         {
-            std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
+            SrwSharedGuard lock(g_settingsLock);
             settings = g_settings;
         }
         {
-            std::shared_lock<std::shared_mutex> lock(g_stateMutex);
+            SrwSharedGuard lock(g_stateLock);
             state = g_state;
         }
         if (!ShouldRunTaskbarTimer(settings, state)) return;
@@ -2682,11 +2754,11 @@ static LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             ModSettings settings;
             BudsBatteryState state;
             {
-                std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
+                SrwSharedGuard lock(g_settingsLock);
                 settings = g_settings;
             }
             {
-                std::shared_lock<std::shared_mutex> lock(g_stateMutex);
+                SrwSharedGuard lock(g_stateLock);
                 state = g_state;
             }
 
@@ -2751,10 +2823,45 @@ static LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
     return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
+static DWORD WINAPI BluetoothWorkerEntry(LPVOID) {
+    try {
+        BluetoothWorkerProc();
+    } catch (...) {
+        WriteDebugLog(L"BluetoothWorkerEntry: swallowed unexpected exception");
+    }
+    return 0;
+}
+
 // --- Dedicated UI Thread Procedure ---
 static void UIThreadProc() {
-    g_uiThreadId = GetCurrentThreadId();
-    WriteDebugLog(L"UIThreadProc: started in thread %lu", g_uiThreadId);
+    // Fix (v1.4.4): Only run UI + Bluetooth worker in the single explorer.exe owning Shell_TrayWnd.
+    // Transient/secondary explorer.exe processes exit silently without touching BT or D2D.
+    const DWORD selfPid = GetCurrentProcessId();
+    HWND hTbCheck = nullptr;
+    for (int attempt = 0; attempt < 120; ++attempt) {
+        if (WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) return;
+        hTbCheck = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (hTbCheck && IsWindow(hTbCheck)) break;
+        if (WaitForSingleObject(g_stopEvent, 250) == WAIT_OBJECT_0) return;
+    }
+    if (!hTbCheck || !IsWindow(hTbCheck)) {
+        WriteDebugLog(L"UIThreadProc: Shell_TrayWnd not found within 30s, exiting");
+        return;
+    }
+    DWORD tbPid = 0;
+    GetWindowThreadProcessId(hTbCheck, &tbPid);
+    if (tbPid != selfPid) {
+        WriteDebugLog(L"UIThreadProc: skipping non-shell explorer.exe (self=%lu shell=%lu)", selfPid, tbPid);
+        return;
+    }
+
+    const DWORD tid = GetCurrentThreadId();
+    g_uiThreadId.store(tid, std::memory_order_release);
+    if (WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) {
+        g_uiThreadId.store(0, std::memory_order_release);
+        return;
+    }
+    WriteDebugLog(L"UIThreadProc: started in shell thread %lu (pid=%lu)", tid, selfPid);
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
@@ -2828,23 +2935,31 @@ static void UIThreadProc() {
         ModSettings settings;
         BudsBatteryState state;
         {
-            std::shared_lock<std::shared_mutex> lock(g_settingsMutex);
+            SrwSharedGuard lock(g_settingsLock);
             settings = g_settings;
         }
         {
-            std::shared_lock<std::shared_mutex> lock(g_stateMutex);
+            SrwSharedGuard lock(g_stateLock);
             state = g_state;
         }
         SyncTaskbarTimer(hTray, settings, state);
         PositionTaskbarPill(g_hTaskbarPillWnd, false, true);
     }
 
-    if (g_uiReadyEvent) SetEvent(g_uiReadyEvent);
+    // Start Bluetooth worker only inside the confirmed shell process
+    HANDLE hWorker = CreateThread(nullptr, 0, BluetoothWorkerEntry, nullptr, 0, nullptr);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+
+    if (g_stopEvent) SetEvent(g_stopEvent);
+    if (hWorker) {
+        WaitForSingleObject(hWorker, 4000);
+        CloseHandle(hWorker);
+        hWorker = nullptr;
     }
 
     CloseFlyout();
@@ -2880,6 +2995,17 @@ static void UIThreadProc() {
     RemoveFontResourceExW(fontNTypePath.c_str(), FR_PRIVATE, nullptr);
 
     CoUninitialize();
+    g_uiThreadId.store(0, std::memory_order_release);
+}
+
+static DWORD WINAPI UIThreadEntry(LPVOID) {
+    try {
+        UIThreadProc();
+    } catch (...) {
+        WriteDebugLog(L"UIThreadEntry: swallowed unexpected exception");
+        g_uiThreadId.store(0, std::memory_order_release);
+    }
+    return 0;
 }
 
 // --- Load Windhawk Mod Settings (returns true if BT settings changed) ---
@@ -2916,7 +3042,7 @@ static bool LoadModSettings() {
 
     bool btChanged = false;
     {
-        std::unique_lock<std::shared_mutex> lock(g_settingsMutex);
+        SrwExclusiveGuard lock(g_settingsLock);
         btChanged = (_wcsicmp(g_settings.deviceMac.c_str(), next.deviceMac.c_str()) != 0 ||
                      g_settings.pollIntervalSec != next.pollIntervalSec);
         g_settings = std::move(next);
@@ -2931,38 +3057,51 @@ static bool LoadModSettings() {
 BOOL Wh_ModInit() {
     LoadModSettings();
     LoadLastKnownCaseBattery();
-    WriteDebugLog(L"CMF Buds ModInit v1.4.3 starting");
+    WriteDebugLog(L"CMF Buds ModInit v1.4.4 starting");
 
-    g_uiReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_stopEvent || !g_wakeEvent) {
+        if (g_stopEvent) { CloseHandle(g_stopEvent); g_stopEvent = nullptr; }
+        if (g_wakeEvent) { CloseHandle(g_wakeEvent); g_wakeEvent = nullptr; }
+        return FALSE;
+    }
 
-    g_uiThread = std::thread(UIThreadProc);
-    WaitForSingleObject(g_uiReadyEvent, 5000);
+    // Non-blocking: UIThreadEntry verifies Shell_TrayWnd ownership before creating windows or BT thread.
+    g_uiThread = CreateThread(nullptr, 0, UIThreadEntry, nullptr, 0, nullptr);
+    if (!g_uiThread) {
+        CloseHandle(g_stopEvent); g_stopEvent = nullptr;
+        CloseHandle(g_wakeEvent); g_wakeEvent = nullptr;
+        return FALSE;
+    }
 
-    g_workerThread = std::thread(BluetoothWorkerProc);
-
-    WriteDebugLog(L"CMF Buds ModInit v1.4.3 completed");
+    WriteDebugLog(L"CMF Buds ModInit v1.4.4 completed");
     return TRUE;
 }
 
 void Wh_ModUninit() {
-    WriteDebugLog(L"CMF Buds ModUninit v1.4.3 starting");
+    WriteDebugLog(L"CMF Buds ModUninit v1.4.4 starting");
 
     if (g_stopEvent) SetEvent(g_stopEvent);
-    if (g_workerThread.joinable()) g_workerThread.join();
 
-    if (g_stopEvent) { CloseHandle(g_stopEvent); g_stopEvent = nullptr; }
-    if (g_wakeEvent) { CloseHandle(g_wakeEvent); g_wakeEvent = nullptr; }
-
-    if (g_uiThreadId != 0) {
-        PostThreadMessageW(g_uiThreadId, WM_QUIT, 0, 0);
+    DWORD uiTid = g_uiThreadId.load(std::memory_order_acquire);
+    if (uiTid != 0) {
+        PostThreadMessageW(uiTid, WM_QUIT, 0, 0);
     }
-    if (g_uiThread.joinable()) g_uiThread.join();
 
-    if (g_uiReadyEvent) { CloseHandle(g_uiReadyEvent); g_uiReadyEvent = nullptr; }
+    bool joined = true;
+    if (g_uiThread) {
+        joined = (WaitForSingleObject(g_uiThread, 6000) == WAIT_OBJECT_0);
+        CloseHandle(g_uiThread);
+        g_uiThread = nullptr;
+    }
 
-    WriteDebugLog(L"CMF Buds ModUninit v1.4.3 completed cleanly");
+    if (joined) {
+        if (g_stopEvent) { CloseHandle(g_stopEvent); g_stopEvent = nullptr; }
+        if (g_wakeEvent) { CloseHandle(g_wakeEvent); g_wakeEvent = nullptr; }
+    }
+
+    WriteDebugLog(L"CMF Buds ModUninit v1.4.4 completed cleanly (joined=%d)", static_cast<int>(joined));
 }
 
 void Wh_ModSettingsChanged() {
